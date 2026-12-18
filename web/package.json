@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "build": "esbuild src/main.ts --bundle --format=esm --target=es2022 --outfile=dist/main.js && cp src/styles.css dist/styles.css && cp index.html dist/index.html"
+    "build": "esbuild src/main.ts --bundle --format=esm --target=es2022 --outfile=dist/main.js && cp src/styles.css dist/styles.css && cp index.html dist/index.html && cp brand/trees-mark.svg dist/trees-mark.svg && cp brand/trees-favicon.svg dist/trees-favicon.svg"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",

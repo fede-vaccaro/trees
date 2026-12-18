@@ -256,18 +256,14 @@ func TestBrowserReaderCommentsAndHighlights(t *testing.T) {
 	checkHL(threads[1], "cell 2")
 	checkHL(threads[2], "fmt.Println")
 
-	// Comments can be closed and opened individually, and the comments rail
-	// itself can be closed from the topbar and reopened from a highlight click.
+	// Comments have no manual open/close control: unresolved threads are open
+	// automatically, and the comments rail itself can be closed from the
+	// topbar and reopened from a highlight click.
 	if !evalBool(t, ctx, `(() => {
-		const card = document.querySelectorAll('.thread-card')[0];
-		const btn = card.querySelector('.thread-toggle');
-		btn.click();
-		const closed = card.classList.contains('closed') && card.querySelector('.thread-body').hidden && btn.textContent.includes('Open');
-		btn.click();
-		const opened = !card.classList.contains('closed') && !card.querySelector('.thread-body').hidden && btn.textContent.includes('Close');
-		return closed && opened;
+		const cards = [...document.querySelectorAll('.thread-card')];
+		return cards.length === 3 && cards.every((card) => !card.querySelector('.thread-toggle') && !card.classList.contains('closed') && !card.querySelector('.thread-body').hidden);
 	})()`) {
-		t.Error("comment open/close toggle failed")
+		t.Error("unresolved comments should open automatically without a toggle button")
 	}
 	if !evalBool(t, ctx, `(() => {
 		document.getElementById('rail-close').click();
@@ -355,6 +351,26 @@ func TestBrowserReaderCommentsAndHighlights(t *testing.T) {
 	if ths[2].Status != "resolved" {
 		t.Fatalf("thread not resolved from UI: %+v", ths[2])
 	}
+	// Resolving a comment closes it automatically; clicking the closed card
+	// opens it again for inspection.
+	waitBrowser(t, ctx, "resolved comment closed", `(() => {
+		const card = document.querySelectorAll('.thread-card')[2];
+		return card.classList.contains('resolved') && card.classList.contains('closed') && card.querySelector('.thread-body').hidden;
+	})()`, 3*time.Second)
+	if !evalBool(t, ctx, `(() => { document.querySelectorAll('.thread-card')[2].click(); return true; })()`) {
+		t.Fatal("could not click resolved thread card")
+	}
+	waitBrowser(t, ctx, "resolved comment opened for inspection", `(() => {
+		const card = document.querySelectorAll('.thread-card')[2];
+		return card.classList.contains('active') && !card.classList.contains('closed') && !card.querySelector('.thread-body').hidden;
+	})()`, 3*time.Second)
+	if !evalBool(t, ctx, `(() => { document.querySelectorAll('.thread-card')[0].click(); return true; })()`) {
+		t.Fatal("could not focus another thread")
+	}
+	waitBrowser(t, ctx, "resolved comment closed again", `(() => {
+		const card = document.querySelectorAll('.thread-card')[2];
+		return !card.classList.contains('active') && card.classList.contains('closed') && card.querySelector('.thread-body').hidden;
+	})()`, 3*time.Second)
 
 	// External edit before the highlight: UI reloads and highlight moves.
 	oldAnchor := threads[0].Anchor

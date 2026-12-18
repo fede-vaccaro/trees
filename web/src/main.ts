@@ -29,7 +29,6 @@ interface State {
   revisions: Revision[];
   activeThreadId: string | null;
   hoverThreadId: string | null;
-  closedThreads: Set<string>;
   railCollapsed: boolean;
   theme: "light" | "dark";
   reattachThreadId: string | null;
@@ -136,7 +135,6 @@ async function boot(): Promise<void> {
     revisions: [],
     activeThreadId: null,
     hoverThreadId: null,
-    closedThreads: new Set(),
     railCollapsed: false,
     theme: "light",
     reattachThreadId: null,
@@ -196,9 +194,18 @@ async function refreshAll(initial: boolean): Promise<void> {
   ]);
   const docChanged = !state.doc || state.doc.contentHash !== doc.contentHash;
   const prevLatest = state.revisions.length ? state.revisions[0].id : "";
+  const prevStatus = new Map(state.threads.map((t) => [t.id, t.status]));
   state.doc = doc;
   state.threads = threadsResp.threads;
   state.revisions = revsResp.revisions;
+  // A thread that just became resolved closes automatically; if it was the
+  // focused thread, drop focus so it cannot stay open by being active.
+  if (state.activeThreadId) {
+    const active = state.threads.find((t) => t.id === state.activeThreadId);
+    if (active && active.status === "resolved" && prevStatus.get(active.id) === "open") {
+      state.activeThreadId = null;
+    }
+  }
   const newLatest = state.revisions.length ? state.revisions[0].id : "";
   if (!state.selectedRevisionId || !state.revisions.some((r) => r.id === state.selectedRevisionId)) {
     state.selectedRevisionId = newLatest;
@@ -343,26 +350,22 @@ function renderThreads(): void {
   }
 }
 
-function updateThreadToggleButton(btn: HTMLButtonElement, closed: boolean): void {
-  btn.setAttribute("aria-expanded", String(!closed));
-  btn.title = closed ? "Open comment" : "Close comment";
-  btn.innerHTML = "";
-  const chevron = el("span", "thread-toggle-chevron", closed ? "▸" : "▾");
-  chevron.setAttribute("aria-hidden", "true");
-  btn.appendChild(chevron);
-  btn.appendChild(document.createTextNode(closed ? "Open" : "Close"));
+// Comments open and close automatically: unresolved threads are open, resolved
+// threads are closed. Focusing a resolved thread (by clicking it) opens it so
+// its history can be inspected or reopened; leaving focus closes it again.
+function isThreadClosed(th: ThreadView): boolean {
+  return th.status === "resolved" && state.activeThreadId !== th.id;
 }
 
-function setThreadClosed(threadId: string, closed: boolean): void {
-  if (closed) state.closedThreads.add(threadId);
-  else state.closedThreads.delete(threadId);
-  const card = document.querySelector<HTMLElement>(`.thread-card[data-thread-id="${CSS.escape(threadId)}"]`);
-  if (!card) return;
-  card.classList.toggle("closed", closed);
-  const body = card.querySelector<HTMLElement>(".thread-body");
-  if (body) body.hidden = closed;
-  const btn = card.querySelector<HTMLButtonElement>(".thread-toggle");
-  if (btn) updateThreadToggleButton(btn, closed);
+function applyThreadOpenState(): void {
+  for (const th of state.threads) {
+    const card = document.querySelector<HTMLElement>(`.thread-card[data-thread-id="${CSS.escape(th.id)}"]`);
+    if (!card) continue;
+    const closed = isThreadClosed(th);
+    card.classList.toggle("closed", closed);
+    const body = card.querySelector<HTMLElement>(".thread-body");
+    if (body) body.hidden = closed;
+  }
 }
 
 function renderThreadCard(th: ThreadView): HTMLElement {
@@ -371,7 +374,7 @@ function renderThreadCard(th: ThreadView): HTMLElement {
   card.style.setProperty("--thread-color", threadColor(th.id));
   if (state.activeThreadId === th.id) card.classList.add("active");
   if (th.status === "resolved") card.classList.add("resolved");
-  const closed = state.closedThreads.has(th.id);
+  const closed = isThreadClosed(th);
   if (closed) card.classList.add("closed");
 
   card.addEventListener("click", (ev) => {
@@ -393,14 +396,6 @@ function renderThreadCard(th: ThreadView): HTMLElement {
   metaRow.appendChild(el("span", "thread-count-label", `${msgCount} message${msgCount === 1 ? "" : "s"}`));
   main.appendChild(metaRow);
   head.appendChild(main);
-  const toggleBtn = el("button", "thread-toggle");
-  toggleBtn.type = "button";
-  updateThreadToggleButton(toggleBtn, closed);
-  toggleBtn.onclick = (ev) => {
-    ev.stopPropagation();
-    setThreadClosed(th.id, !state.closedThreads.has(th.id));
-  };
-  head.appendChild(toggleBtn);
   card.appendChild(head);
 
   const body = el("div", "thread-body");
@@ -421,8 +416,14 @@ function renderThreadCard(th: ThreadView): HTMLElement {
   const resolveBtn = el("button", "btn", th.status === "open" ? "Resolve" : "Reopen");
   resolveBtn.onclick = async (ev) => {
     ev.stopPropagation();
+    const nextStatus = th.status === "open" ? "resolved" : "open";
     try {
-      await state.api.setThreadStatus(th.id, th.status === "open" ? "resolved" : "open");
+      await state.api.setThreadStatus(th.id, nextStatus);
+      if (nextStatus === "resolved") {
+        if (state.activeThreadId === th.id) state.activeThreadId = null;
+      } else {
+        state.activeThreadId = th.id;
+      }
       await refreshAll(false);
     } catch (e) {
       toast(errorMessage(e));
@@ -686,10 +687,11 @@ function setActiveThread(id: string | null): void {
     card.classList.toggle("active", card.dataset.threadId === id);
   });
   if (id) {
-    // Opening a thread expands its card and reveals the comments rail.
-    setThreadClosed(id, false);
+    // Focusing a thread reveals the comments rail; unresolved threads are
+    // already open, and a focused resolved thread opens for inspection.
     setRailCollapsed(false);
   }
+  applyThreadOpenState();
   updateHighlights();
   if (!id) return;
   const card = document.querySelector<HTMLElement>(`.thread-card[data-thread-id="${CSS.escape(id)}"]`);
@@ -806,7 +808,7 @@ function renderHighlightTooltip(th: ThreadView): void {
   dot.style.background = threadColor(th.id);
   head.appendChild(dot);
   head.appendChild(el("span", "", th.status === "resolved" ? "Resolved comment" : "Comment"));
-  head.appendChild(el("span", "hl-tip-hint", state.closedThreads.has(th.id) ? "Click to open" : "Click to focus"));
+  head.appendChild(el("span", "hl-tip-hint", isThreadClosed(th) ? "Click to open" : "Click to focus"));
   tooltip.appendChild(head);
   tooltip.appendChild(el("div", "hl-tip-quote", th.anchor.quote || "Highlighted passage"));
   const last = th.messages[th.messages.length - 1];

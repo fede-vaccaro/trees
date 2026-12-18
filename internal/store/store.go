@@ -148,7 +148,7 @@ func Open(dataDir string) (*Store, error) {
 	if err := os.MkdirAll(snapDir, 0o755); err != nil {
 		return nil, err
 	}
-	dbPath := filepath.Join(dataDir, "mdreview.db")
+	dbPath := filepath.Join(dataDir, "trees.db")
 	dsn := "file:" + dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -701,7 +701,7 @@ func StableOpenCodeMessageID(queueItemID string) string {
 	if base == "" {
 		base = "0"
 	}
-	return "msg_mdr" + base
+	return "msg_trs" + base
 }
 
 // GetMessage loads a message by id.

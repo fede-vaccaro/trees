@@ -20,7 +20,7 @@ import (
 )
 
 // DefaultAgent is the id of the review agent configured in the overlay.
-const DefaultAgent = "mdreview"
+const DefaultAgent = "trees"
 
 // Reference is a read-only reference repository exposed to the agent.
 type Reference struct {
@@ -205,7 +205,7 @@ func binaryName(cfg ServerConfig) string {
 	if cfg.Binary != "" {
 		return cfg.Binary
 	}
-	if b := os.Getenv("MDREVIEW_OPENCODE_BIN"); b != "" {
+	if b := os.Getenv("TREES_OPENCODE_BIN"); b != "" {
 		return b
 	}
 	return "opencode"

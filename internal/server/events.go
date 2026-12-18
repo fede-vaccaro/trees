@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"sync"
 
-	"mdreview/internal/session"
+	"trees/internal/session"
 )
 
 // EventHub fans session notices out to SSE clients.

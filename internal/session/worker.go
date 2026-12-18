@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"mdreview/internal/anchor"
-	"mdreview/internal/store"
+	"trees/internal/anchor"
+	"trees/internal/store"
 )
 
 type processOutcome int

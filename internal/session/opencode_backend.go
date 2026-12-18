@@ -7,8 +7,8 @@ import (
 	"os"
 	"sync"
 
-	"mdreview/internal/opencode"
-	"mdreview/internal/store"
+	"trees/internal/opencode"
+	"trees/internal/store"
 )
 
 type serverSlot struct {
@@ -38,7 +38,7 @@ type ManagedBackend struct {
 // NewManagedBackend creates an OpenCode-backed AgentBackend.
 func NewManagedBackend(st *store.Store, binary string) *ManagedBackend {
 	if binary == "" {
-		binary = os.Getenv("MDREVIEW_OPENCODE_BIN")
+		binary = os.Getenv("TREES_OPENCODE_BIN")
 	}
 	return &ManagedBackend{store: st, binary: binary, sessions: map[string]*managedSession{}}
 }
@@ -180,7 +180,7 @@ func (b *ManagedBackend) EnsureSession(ctx context.Context, reviewSessionID, exi
 		return s.ID, nil
 	}
 	sum := sha256.Sum256([]byte(reviewSessionID))
-	ocID := "ses_mdr" + hex.EncodeToString(sum[:])[:20]
+	ocID := "ses_trs" + hex.EncodeToString(sum[:])[:20]
 	s, err := client.CreateSession(ctx, ocID, title, opencode.DefaultAgent)
 	if err != nil {
 		return "", err

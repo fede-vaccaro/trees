@@ -280,7 +280,7 @@ and applied at startup. Writes that change queue state, messages and revisions
 use transactions. The database uses WAL mode and a busy timeout.
 
 The application data directory follows the platform convention
-(`$XDG_DATA_HOME/mdreview` on Linux, Application Support on macOS, AppData on
+(`$XDG_DATA_HOME/trees` on Linux, Application Support on macOS, AppData on
 Windows) and can be overridden by a flag.
 
 ## Local server and UI
@@ -312,7 +312,7 @@ There is no stream picker, branch view or separate jobs page.
 ## Code layout
 
 ```text
-cmd/mdreview/             flags, data directory, browser launch
+cmd/trees/             flags, data directory, browser launch
 internal/doc/             Markdown rendering, source map, selection model
 internal/anchor/          anchor creation, diff mapping, re-resolution
 internal/session/         review session, queue worker, prompt building

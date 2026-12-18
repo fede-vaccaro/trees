@@ -1,4 +1,4 @@
-// Package opencode adapts the local OpenCode HTTP API for mdreview: a client
+// Package opencode adapts the local OpenCode HTTP API for trees: a client
 // for sessions, prompts, messages, permissions and events, plus a managed
 // server process configured per review session.
 package opencode

@@ -14,16 +14,16 @@ import (
 	"testing"
 	"time"
 
-	"mdreview/internal/store"
+	"trees/internal/store"
 )
 
 // TestRealOpenCodeSpike is an opt-in smoke test against a real installed
 // OpenCode server with a fake OpenAI-compatible model. Run with:
 //
-//	MDREVIEW_OPENCODE_SPIKE=1 go test ./internal/session -run TestRealOpenCodeSpike -v
+//	TREES_OPENCODE_SPIKE=1 go test ./internal/session -run TestRealOpenCodeSpike -v
 func TestRealOpenCodeSpike(t *testing.T) {
-	if os.Getenv("MDREVIEW_OPENCODE_SPIKE") != "1" {
-		t.Skip("set MDREVIEW_OPENCODE_SPIKE=1 to run the real OpenCode spike")
+	if os.Getenv("TREES_OPENCODE_SPIKE") != "1" {
+		t.Skip("set TREES_OPENCODE_SPIKE=1 to run the real OpenCode spike")
 	}
 	if _, err := exec.LookPath("opencode"); err != nil {
 		t.Skip("opencode not installed")

@@ -1,4 +1,4 @@
-// Command mdreview serves a local Markdown review UI with comments, anchors,
+// Command trees serves a local Markdown review UI with comments, anchors,
 // revisions and an OpenCode-backed review agent.
 package main
 
@@ -18,9 +18,9 @@ import (
 	"syscall"
 	"time"
 
-	"mdreview/internal/server"
-	"mdreview/internal/session"
-	"mdreview/internal/store"
+	"trees/internal/server"
+	"trees/internal/session"
+	"trees/internal/store"
 )
 
 type refFlags []store.Repo
@@ -42,25 +42,25 @@ func (r *refFlags) Set(v string) error {
 func defaultDataDir() string {
 	if runtime.GOOS == "windows" {
 		if appData := os.Getenv("AppData"); appData != "" {
-			return filepath.Join(appData, "mdreview")
+			return filepath.Join(appData, "trees")
 		}
 		if d, err := os.UserConfigDir(); err == nil {
-			return filepath.Join(d, "mdreview")
+			return filepath.Join(d, "trees")
 		}
 	}
 	if runtime.GOOS == "darwin" {
 		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, "Library", "Application Support", "mdreview")
+			return filepath.Join(home, "Library", "Application Support", "trees")
 		}
 	}
 	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
-		return filepath.Join(xdg, "mdreview")
+		return filepath.Join(xdg, "trees")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return filepath.Join(".", ".mdreview")
+		return filepath.Join(".", ".trees")
 	}
-	return filepath.Join(home, ".local", "share", "mdreview")
+	return filepath.Join(home, ".local", "share", "trees")
 }
 
 func randomToken() string {
@@ -103,7 +103,7 @@ func openBrowser(url string) error {
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "mdreview:", err)
+		fmt.Fprintln(os.Stderr, "trees:", err)
 		os.Exit(1)
 	}
 }
@@ -116,7 +116,7 @@ func run() error {
 	noBrowser := flag.Bool("no-browser", false, "do not open the browser automatically")
 	noAgent := flag.Bool("no-agent", false, "run without the OpenCode agent (reader and comments only)")
 	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "Usage: mdreview [flags] <document.md>\n\nFlags:\n")
+		fmt.Fprintf(flag.CommandLine.Output(), "Usage: trees [flags] <document.md>\n\nFlags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -180,10 +180,10 @@ func run() error {
 		_ = mgr.Close(context.Background())
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "mdreview: %s (%s)\n", url, sess.DocumentPath)
+	fmt.Fprintf(os.Stderr, "trees: %s (%s)\n", url, sess.DocumentPath)
 	if !*noBrowser {
 		if err := openBrowser(url); err != nil {
-			fmt.Fprintf(os.Stderr, "mdreview: could not open browser: %v\n", err)
+			fmt.Fprintf(os.Stderr, "trees: could not open browser: %v\n", err)
 		}
 	}
 	<-ctx.Done()

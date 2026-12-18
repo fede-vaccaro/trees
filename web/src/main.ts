@@ -725,7 +725,7 @@ function applyTheme(theme: "light" | "dark", persist = true): void {
   btn.setAttribute("aria-label", label);
   if (persist) {
     try {
-      localStorage.setItem("mdreview-theme", theme);
+      localStorage.setItem("trees-theme", theme);
     } catch {
       // Ignore storage failures.
     }
@@ -742,7 +742,7 @@ function updateHighlights(): void {
   if (!cssHighlights || !HighlightCtor || !state.doc) return;
   // Remove all our registered highlights.
   for (const name of Array.from(cssHighlights.keys() as Iterable<string>)) {
-    if (String(name).startsWith("mdreview-")) cssHighlights.delete(name);
+    if (String(name).startsWith("trees-")) cssHighlights.delete(name);
   }
   const dark = state.theme === "dark";
   for (const th of state.threads) {
@@ -752,7 +752,7 @@ function updateHighlights(): void {
     const color = threadColor(th.id);
     const active = th.id === state.activeThreadId;
     const hover = th.id === state.hoverThreadId;
-    const name = `mdreview-${th.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+    const name = `trees-${th.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
     cssHighlights.set(name, new HighlightCtor(...ranges));
     const fillAlpha = active ? (dark ? 0.46 : 0.34) : hover ? (dark ? 0.38 : 0.28) : dark ? 0.24 : 0.17;
     const lineAlpha = active ? 0.95 : hover ? 0.85 : dark ? 0.75 : 0.6;
@@ -1007,5 +1007,5 @@ function setupListeners(): void {
 }
 
 boot().catch((e) => {
-  document.body.innerHTML = `<pre style="padding:20px;color:#b91c1c">Failed to start mdreview UI: ${String(e)}</pre>`;
+  document.body.innerHTML = `<pre style="padding:20px;color:#b91c1c">Failed to start trees UI: ${String(e)}</pre>`;
 });

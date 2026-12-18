@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"mdreview/internal/store"
+	"trees/internal/store"
 )
 
 type submittedPrompt struct {

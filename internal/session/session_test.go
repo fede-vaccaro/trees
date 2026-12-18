@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"mdreview/internal/anchor"
-	"mdreview/internal/store"
+	"trees/internal/anchor"
+	"trees/internal/store"
 )
 
 func TestBuildPromptShape(t *testing.T) {

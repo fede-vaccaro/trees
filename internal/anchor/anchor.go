@@ -9,7 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"mdreview/internal/doc"
+	"trees/internal/doc"
 )
 
 const contextBytes = 64

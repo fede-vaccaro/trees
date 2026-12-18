@@ -1,4 +1,4 @@
-// Package server exposes mdreview's local HTTP API, SSE stream, assets and
+// Package server exposes trees's local HTTP API, SSE stream, assets and
 // embedded UI.
 package server
 
@@ -17,12 +17,12 @@ import (
 	"strings"
 	"time"
 
-	"mdreview/internal/session"
-	"mdreview/internal/store"
-	webui "mdreview/web"
+	"trees/internal/session"
+	"trees/internal/store"
+	webui "trees/web"
 )
 
-const cookieName = "mdreview_token"
+const cookieName = "trees_token"
 
 // Server is the local HTTP server.
 type Server struct {

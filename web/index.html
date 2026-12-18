@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>mdreview</title>
+  <title>trees</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&family=Titillium+Web:wght@400;600;700&display=swap" rel="stylesheet">
   <script>
     try {
-      const saved = localStorage.getItem("mdreview-theme");
+      const saved = localStorage.getItem("trees-theme");
       const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
       document.documentElement.dataset.theme = saved === "dark" || saved === "light" ? saved : prefersDark ? "dark" : "light";
     } catch (_) {
@@ -24,7 +24,7 @@
       <button id="outline-toggle" class="icon-btn" title="Toggle outline" aria-label="Toggle outline">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
       </button>
-      <div class="brand" aria-label="mdreview">
+      <div class="brand" aria-label="trees">
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 32 32" width="26" height="26" fill="none">
             <path d="M16 3.5 27 9.8v12.4L16 28.5 5 22.2V9.8L16 3.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
@@ -32,7 +32,7 @@
             <path d="M10.5 12.9 21.5 6.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity=".55"/>
           </svg>
         </span>
-        <span class="brand-name">mdreview</span>
+        <span class="brand-name">trees</span>
       </div>
       <div class="doc-title">
         <span class="doc-path" id="doc-path"></span>

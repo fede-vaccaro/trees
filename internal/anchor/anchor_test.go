@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"mdreview/internal/doc"
+	"trees/internal/doc"
 )
 
 func TestDiffAndMapRanges(t *testing.T) {

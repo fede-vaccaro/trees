@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"mdreview/internal/session"
-	"mdreview/internal/store"
+	"trees/internal/session"
+	"trees/internal/store"
 )
 
 type serverTest struct {

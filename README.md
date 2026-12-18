@@ -1,4 +1,4 @@
-# mdreview
+# trees
 
 A local Markdown review application: render a Markdown document, select text,
 leave comments, and have an OpenCode-backed agent answer in threads and edit
@@ -11,20 +11,20 @@ Go binary.
 
 ```sh
 cd web && npm install && npm run build && cd ..
-go build ./cmd/mdreview
+go build ./cmd/trees
 ```
 
 ## Run
 
 ```sh
-./mdreview [flags] path/to/document.md
+./trees [flags] path/to/document.md
 ```
 
 Flags:
 
 - `--data-dir <dir>`: application data directory (defaults to
-  `$XDG_DATA_HOME/mdreview`, `~/Library/Application Support/mdreview` on macOS,
-  or `%AppData%\mdreview` on Windows).
+  `$XDG_DATA_HOME/trees`, `~/Library/Application Support/trees` on macOS,
+  or `%AppData%\trees` on Windows).
 - `--repo <dir>`: primary repository root (defaults to the enclosing git root
   or the document's directory). The document must live under this root.
 - `--ref alias=path`: read-only reference repository, repeatable.
@@ -63,7 +63,7 @@ opt-in real OpenCode smoke test starts the installed `opencode` server with an
 isolated config/data directory and a fake local model:
 
 ```sh
-MDREVIEW_OPENCODE_SPIKE=1 go test ./internal/session -run TestRealOpenCodeSpike -v
+TREES_OPENCODE_SPIKE=1 go test ./internal/session -run TestRealOpenCodeSpike -v
 ```
 
 It verifies session resume, the config overlay (references, read-only sandbox,
@@ -73,7 +73,7 @@ follow-ups sharing history, and restarting the managed server while idle.
 ## Layout
 
 ```text
-cmd/mdreview/        flags, data directory, browser launch
+cmd/trees/        flags, data directory, browser launch
 internal/doc/        Markdown rendering, source map, sanitisation, assets
 internal/anchor/     anchors, diff hunks, exact/fuzzy re-resolution
 internal/session/    review sessions, queue worker, prompt, revisions

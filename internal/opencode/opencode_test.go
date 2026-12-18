@@ -66,13 +66,13 @@ func TestBuildConfigOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.DefaultAgent != "mdreview" {
+	if o.DefaultAgent != "trees" {
 		t.Errorf("default agent = %q", o.DefaultAgent)
 	}
 	if o.References["lib"].Path != "/refs/lib" {
 		t.Errorf("reference = %+v", o.References)
 	}
-	agent := o.Agents["mdreview"]
+	agent := o.Agents["trees"]
 	if agent.System != "Review carefully." {
 		t.Errorf("system = %q", agent.System)
 	}
@@ -145,7 +145,7 @@ func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	switch {
 	case r.Method == http.MethodGet && path == "/api/agent":
-		json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "mdreview"}}})
+		json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "trees"}}})
 		return
 	case r.Method == http.MethodPost && path == "/api/session":
 		var body struct{ ID, Title, Agent string }
@@ -312,12 +312,12 @@ func TestClientAPI(t *testing.T) {
 	f := newFakeServer(t)
 	c := NewClient(f.srv.URL, f.password)
 	ctx := context.Background()
-	s1, err := c.CreateSession(ctx, "ses_test1", "doc", "mdreview")
+	s1, err := c.CreateSession(ctx, "ses_test1", "doc", "trees")
 	if err != nil || s1.ID != "ses_test1" {
 		t.Fatalf("create session = %+v %v", s1, err)
 	}
 	// Idempotent create.
-	s2, err := c.CreateSession(ctx, "ses_test1", "changed title", "mdreview")
+	s2, err := c.CreateSession(ctx, "ses_test1", "changed title", "trees")
 	if err != nil || s2.ID != "ses_test1" || s2.Title != "doc" {
 		t.Fatalf("idempotent create = %+v %v", s2, err)
 	}
@@ -325,17 +325,17 @@ func TestClientAPI(t *testing.T) {
 		t.Errorf("missing session err = %v", err)
 	}
 	// Prompt with stable id; resend is idempotent.
-	if err := c.Prompt(ctx, s1.ID, "msg_mdrtest", "Hello"); err != nil {
+	if err := c.Prompt(ctx, s1.ID, "msg_trstest", "Hello"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Prompt(ctx, s1.ID, "msg_mdrtest", "Hello again"); err != nil {
+	if err := c.Prompt(ctx, s1.ID, "msg_trstest", "Hello again"); err != nil {
 		t.Fatal(err)
 	}
 	// Wait for completion and check paginated Messages.
 	deadline := time.Now().Add(2 * time.Second)
 	var st RunStatus
 	for time.Now().Before(deadline) {
-		st, err = c.RunStatus(ctx, s1.ID, "msg_mdrtest")
+		st, err = c.RunStatus(ctx, s1.ID, "msg_trstest")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -351,7 +351,7 @@ func TestClientAPI(t *testing.T) {
 	if err != nil || len(msgs) != 3 {
 		t.Fatalf("messages len=%d err=%v msgs=%+v", len(msgs), err, msgs)
 	}
-	if _, ok := f.promptCalls["msg_mdrtest"]; !ok {
+	if _, ok := f.promptCalls["msg_trstest"]; !ok {
 		t.Error("prompt not tracked")
 	}
 	// Missing stable message id -> RunMissing.
@@ -380,7 +380,7 @@ func TestClientAPI(t *testing.T) {
 	}
 	// AgentIDs readiness.
 	ids, err := c.AgentIDs(ctx)
-	if err != nil || len(ids) != 1 || ids[0] != "mdreview" {
+	if err != nil || len(ids) != 1 || ids[0] != "trees" {
 		t.Errorf("agent ids = %v %v", ids, err)
 	}
 }
@@ -445,7 +445,7 @@ func TestCompleteWhileAppDown(t *testing.T) {
 	f.runDelay = 10 * time.Millisecond
 	c1 := NewClient(f.srv.URL, f.password)
 	ctx := context.Background()
-	if _, err := c1.CreateSession(ctx, "ses_down", "doc", "mdreview"); err != nil {
+	if _, err := c1.CreateSession(ctx, "ses_down", "doc", "trees"); err != nil {
 		t.Fatal(err)
 	}
 	if err := c1.Prompt(ctx, "ses_down", "msg_down", "question"); err != nil {

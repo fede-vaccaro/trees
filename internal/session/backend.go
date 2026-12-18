@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"strings"
 
-	"mdreview/internal/anchor"
+	"trees/internal/anchor"
 )
 
 // RunState mirrors the states of an OpenCode prompt run we care about.

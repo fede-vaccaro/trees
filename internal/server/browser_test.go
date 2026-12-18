@@ -14,7 +14,7 @@ import (
 
 	"github.com/chromedp/chromedp"
 
-	"mdreview/internal/session"
+	"trees/internal/session"
 )
 
 func findChrome() string {
@@ -230,18 +230,18 @@ func TestBrowserReaderCommentsAndHighlights(t *testing.T) {
 	}
 
 	// Highlights are drawn for all three threads and cover the right text.
-	waitBrowser(t, ctx, "three highlights", "window.CSS && CSS.highlights && [...CSS.highlights.keys()].filter(k => k.startsWith('mdreview-')).length >= 3", 5*time.Second)
+	waitBrowser(t, ctx, "three highlights", "window.CSS && CSS.highlights && [...CSS.highlights.keys()].filter(k => k.startsWith('trees-')).length >= 3", 5*time.Second)
 	hl := map[string][]string{}
 	evalJSON(t, ctx, `(() => {
 		const out = {};
 		for (const [name, h] of CSS.highlights) {
-			if (!name.startsWith('mdreview-')) continue;
+			if (!name.startsWith('trees-')) continue;
 			out[name] = Array.from(h).map((r) => r.toString());
 		}
 		return out;
 	})()`, &hl)
 	checkHL := func(th session.ThreadView, want string) {
-		name := "mdreview-" + strings.Map(func(r rune) rune {
+		name := "trees-" + strings.Map(func(r rune) rune {
 			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
 				return r
 			}
@@ -384,7 +384,7 @@ func TestBrowserReaderCommentsAndHighlights(t *testing.T) {
 	}
 	// The highlight in the refreshed document still covers "bold".
 	waitBrowser(t, ctx, "moved highlight", fmt.Sprintf(`(() => {
-		const h = CSS.highlights.get('mdreview-%s');
+		const h = CSS.highlights.get('trees-%s');
 		return !!h && Array.from(h).some((r) => r.toString() === 'bold');
 	})()`, moved.ID), 5*time.Second)
 
@@ -497,7 +497,7 @@ func TestBrowserUnicodeSelection(t *testing.T) {
 		t.Errorf("unicode source range = %d..%d, want %d..%d", a.Start, a.End, wantStart, wantStart+len(want))
 	}
 	waitBrowser(t, ctx, "unicode highlight", fmt.Sprintf(`(() => {
-		const h = CSS.highlights.get('mdreview-%s');
+		const h = CSS.highlights.get('trees-%s');
 		return !!h && Array.from(h).some((r) => r.toString() === %s);
 	})()`, threads[0].ID, strconv.Quote(want)), 5*time.Second)
 }

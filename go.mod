@@ -1,4 +1,4 @@
-module mdreview
+module trees
 
 go 1.26.4
 

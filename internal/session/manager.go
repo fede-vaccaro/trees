@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"mdreview/internal/anchor"
-	"mdreview/internal/doc"
-	"mdreview/internal/store"
+	"trees/internal/anchor"
+	"trees/internal/doc"
+	"trees/internal/store"
 )
 
 var (
@@ -432,7 +432,7 @@ func atomicWriteFile(path string, content []byte) error {
 	if st, err := os.Stat(path); err == nil {
 		mode = st.Mode().Perm()
 	}
-	tmp, err := os.CreateTemp(dir, ".mdreview-*")
+	tmp, err := os.CreateTemp(dir, ".trees-*")
 	if err != nil {
 		return err
 	}

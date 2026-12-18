@@ -256,6 +256,67 @@ func TestBrowserReaderCommentsAndHighlights(t *testing.T) {
 	checkHL(threads[1], "cell 2")
 	checkHL(threads[2], "fmt.Println")
 
+	// Comments can be closed and opened individually, and the comments rail
+	// itself can be closed from the topbar and reopened from a highlight click.
+	if !evalBool(t, ctx, `(() => {
+		const card = document.querySelectorAll('.thread-card')[0];
+		const btn = card.querySelector('.thread-toggle');
+		btn.click();
+		const closed = card.classList.contains('closed') && card.querySelector('.thread-body').hidden && btn.textContent.includes('Open');
+		btn.click();
+		const opened = !card.classList.contains('closed') && !card.querySelector('.thread-body').hidden && btn.textContent.includes('Close');
+		return closed && opened;
+	})()`) {
+		t.Error("comment open/close toggle failed")
+	}
+	if !evalBool(t, ctx, `(() => {
+		document.getElementById('rail-close').click();
+		const collapsed = document.getElementById('rail').classList.contains('collapsed');
+		document.getElementById('rail-toggle').click();
+		const restored = !document.getElementById('rail').classList.contains('collapsed');
+		return collapsed && restored;
+	})()`) {
+		t.Error("comments rail close/open toggle failed")
+	}
+	// Light and dark themes toggle and persist the theme attribute.
+	var themeBefore string
+	evalJSON(t, ctx, `document.documentElement.dataset.theme`, &themeBefore)
+	if !evalBool(t, ctx, `(() => { document.getElementById('theme-toggle').click(); return true; })()`) {
+		t.Fatal("could not click theme toggle")
+	}
+	waitBrowser(t, ctx, "theme toggled", fmt.Sprintf("document.documentElement.dataset.theme !== %s", strconv.Quote(themeBefore)), 2*time.Second)
+	if !evalBool(t, ctx, `(() => { document.getElementById('theme-toggle').click(); return true; })()`) {
+		t.Fatal("could not click theme toggle back")
+	}
+	waitBrowser(t, ctx, "theme restored", fmt.Sprintf("document.documentElement.dataset.theme === %s", strconv.Quote(themeBefore)), 2*time.Second)
+
+	// Hovering a highlight shows an interactive peek tooltip and pointer cursor.
+	if !evalBool(t, ctx, `(() => {
+		const leaf = [...document.querySelectorAll('#document [data-leaf]')].find((s) => s.textContent === 'bold');
+		leaf.scrollIntoView({block: 'center'});
+		return true;
+	})()`) {
+		t.Fatal("could not scroll to highlight")
+	}
+	time.Sleep(150 * time.Millisecond)
+	var hoverPos struct{ X, Y float64 }
+	evalJSON(t, ctx, `(() => {
+		const leaf = [...document.querySelectorAll('#document [data-leaf]')].find((s) => s.textContent === 'bold');
+		const r = leaf.getBoundingClientRect();
+		return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+	})()`, &hoverPos)
+	if !evalBool(t, ctx, fmt.Sprintf(`(() => {
+		document.getElementById('document').dispatchEvent(new MouseEvent('mousemove', {clientX: %f, clientY: %f, bubbles: true}));
+		return true;
+	})()`, hoverPos.X, hoverPos.Y)) {
+		t.Fatal("could not dispatch hover")
+	}
+	waitBrowser(t, ctx, "highlight tooltip", `!document.getElementById('highlight-tooltip').hidden && document.getElementById('highlight-tooltip').textContent.includes('Click to') && document.getElementById('document').classList.contains('over-highlight')`, 3*time.Second)
+	if !evalBool(t, ctx, `(() => { document.getElementById('document').dispatchEvent(new MouseEvent('mouseleave')); return true; })()`) {
+		t.Fatal("could not dispatch mouseleave")
+	}
+	waitBrowser(t, ctx, "highlight tooltip hidden", `document.getElementById('highlight-tooltip').hidden`, 2*time.Second)
+
 	// Clicking a thread card focuses it; clicking its highlight focuses it back.
 	if !evalBool(t, ctx, `(() => { document.querySelectorAll('.thread-card')[1].click(); return true; })()`) {
 		t.Fatal("could not click thread card")

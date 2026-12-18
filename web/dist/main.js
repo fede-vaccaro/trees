@@ -296,7 +296,7 @@ function sourceRangeToDomRanges(article2, map, start, end) {
 }
 
 // src/main.ts
-var COLORS = ["#f59e0b", "#3b82f6", "#10b981", "#ef4444", "#8b5cf6", "#ec4899", "#14b8a6", "#f97316"];
+var COLORS = ["#0065ff", "#8739b1", "#23a675", "#ff6b57", "#08b1ff", "#d97706", "#db2777", "#4f46e5"];
 var state;
 var article;
 var docScroll;
@@ -306,6 +306,8 @@ var modalTitle;
 var modalBody;
 var highlightStyle;
 var toastEl;
+var tooltip;
+var rail;
 function $(id) {
   const el2 = document.getElementById(id);
   if (!el2) throw new Error(`missing element #${id}`);
@@ -360,6 +362,8 @@ async function boot() {
   modalBody = $("modal-body");
   highlightStyle = $("highlight-style");
   toastEl = $("toast");
+  tooltip = $("highlight-tooltip");
+  rail = $("rail");
   const resp = await fetch("/api/session", { credentials: "same-origin" });
   if (!resp.ok) throw new Error("could not load session");
   const payload = await resp.json();
@@ -370,6 +374,10 @@ async function boot() {
     threads: [],
     revisions: [],
     activeThreadId: null,
+    hoverThreadId: null,
+    closedThreads: /* @__PURE__ */ new Set(),
+    railCollapsed: false,
+    theme: "light",
     reattachThreadId: null,
     lastSelection: null,
     selectedRevisionId: "",
@@ -377,6 +385,8 @@ async function boot() {
     refreshTimer: null,
     toastTimer: null
   };
+  applyTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light", false);
+  setRailCollapsed(false);
   $("doc-path").textContent = state.session.documentPath;
   setupListeners();
   await refreshAll(true);
@@ -450,6 +460,8 @@ function renderDocument() {
     const id = sp.dataset.leaf;
     if (id) state.leafSpans.set(id, sp);
   });
+  hideHighlightHover();
+  tooltip.hidden = true;
   if (oldHash && oldHash !== state.doc.contentHash) {
     docScroll.scrollTop = prevTop;
     state.lastSelection = null;
@@ -540,13 +552,34 @@ function renderThreads() {
   const container = $("threads");
   container.innerHTML = "";
   $("thread-count").textContent = String(state.threads.length);
+  $("rail-toggle-count").textContent = String(state.threads.length);
   if (state.threads.length === 0) {
-    container.appendChild(el("div", "empty-rail", "Select text in the document to leave a comment."));
+    container.appendChild(el("div", "empty-rail", "Select text in the document to leave a comment. Highlights in the document open their comment thread."));
     return;
   }
   for (const th of state.threads) {
     container.appendChild(renderThreadCard(th));
   }
+}
+function updateThreadToggleButton(btn, closed) {
+  btn.setAttribute("aria-expanded", String(!closed));
+  btn.title = closed ? "Open comment" : "Close comment";
+  btn.innerHTML = "";
+  const chevron = el("span", "thread-toggle-chevron", closed ? "\u25B8" : "\u25BE");
+  chevron.setAttribute("aria-hidden", "true");
+  btn.appendChild(chevron);
+  btn.appendChild(document.createTextNode(closed ? "Open" : "Close"));
+}
+function setThreadClosed(threadId, closed) {
+  if (closed) state.closedThreads.add(threadId);
+  else state.closedThreads.delete(threadId);
+  const card = document.querySelector(`.thread-card[data-thread-id="${CSS.escape(threadId)}"]`);
+  if (!card) return;
+  card.classList.toggle("closed", closed);
+  const body = card.querySelector(".thread-body");
+  if (body) body.hidden = closed;
+  const btn = card.querySelector(".thread-toggle");
+  if (btn) updateThreadToggleButton(btn, closed);
 }
 function renderThreadCard(th) {
   const card = el("div", "thread-card");
@@ -554,22 +587,38 @@ function renderThreadCard(th) {
   card.style.setProperty("--thread-color", threadColor(th.id));
   if (state.activeThreadId === th.id) card.classList.add("active");
   if (th.status === "resolved") card.classList.add("resolved");
+  const closed = state.closedThreads.has(th.id);
+  if (closed) card.classList.add("closed");
   card.addEventListener("click", (ev) => {
     const target = ev.target;
     if (target.closest("button, textarea, input, select, a, .thread-actions, .attention-box, .reply-form")) return;
     setActiveThread(th.id);
   });
   const head = el("div", "thread-head");
+  head.appendChild(el("span", "thread-dot"));
+  const main = el("div", "thread-main");
   const quote = el("div", "thread-quote", th.anchor.quote || "(empty quote)");
   quote.title = th.anchor.quote;
-  head.appendChild(quote);
+  main.appendChild(quote);
+  const metaRow = el("div", "thread-meta-row");
+  if (th.anchor.unanchored) metaRow.appendChild(el("span", "badge unanchored", "Unanchored"));
+  if (th.status === "resolved") metaRow.appendChild(el("span", "badge resolved", "Resolved"));
+  const msgCount = th.messages.length;
+  metaRow.appendChild(el("span", "thread-count-label", `${msgCount} message${msgCount === 1 ? "" : "s"}`));
+  main.appendChild(metaRow);
+  head.appendChild(main);
+  const toggleBtn = el("button", "thread-toggle");
+  toggleBtn.type = "button";
+  updateThreadToggleButton(toggleBtn, closed);
+  toggleBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    setThreadClosed(th.id, !state.closedThreads.has(th.id));
+  };
+  head.appendChild(toggleBtn);
+  card.appendChild(head);
+  const body = el("div", "thread-body");
+  body.hidden = closed;
   const actions = el("div", "thread-actions");
-  if (th.anchor.unanchored) {
-    actions.appendChild(el("span", "badge unanchored", "Unanchored"));
-  }
-  if (th.status === "resolved") {
-    actions.appendChild(el("span", "badge resolved", "Resolved"));
-  }
   const reattachBtn = el("button", "btn", "Reattach");
   reattachBtn.title = "Select text in the document, then attach it to this comment";
   reattachBtn.onclick = (ev) => {
@@ -592,8 +641,7 @@ function renderThreadCard(th) {
     }
   };
   actions.appendChild(resolveBtn);
-  head.appendChild(actions);
-  card.appendChild(head);
+  body.appendChild(actions);
   const messages = el("div", "messages");
   const renderedQueue = /* @__PURE__ */ new Set();
   for (const msg of th.messages) {
@@ -612,19 +660,20 @@ function renderThreadCard(th) {
       }
     }
   }
-  card.appendChild(messages);
+  body.appendChild(messages);
   for (const item of th.queueItems) {
     if (item.state !== "done" || item.attention || item.error || item.resultRevisionId) {
-      card.appendChild(renderQueueState(th, item));
+      body.appendChild(renderQueueState(th, item));
     }
     if (item.resultRevisionId && !renderedQueue.has(item.resultRevisionId)) {
       renderedQueue.add(item.resultRevisionId);
-      card.appendChild(renderEditCard(th, item, item.resultRevisionId));
+      body.appendChild(renderEditCard(th, item, item.resultRevisionId));
     }
   }
   if (th.status === "open") {
-    card.appendChild(renderReplyForm(th));
+    body.appendChild(renderReplyForm(th));
   }
+  card.appendChild(body);
   return card;
 }
 function renderMessageBody(msg) {
@@ -833,6 +882,10 @@ function setActiveThread(id) {
   document.querySelectorAll(".thread-card").forEach((card2) => {
     card2.classList.toggle("active", card2.dataset.threadId === id);
   });
+  if (id) {
+    setThreadClosed(id, false);
+    setRailCollapsed(false);
+  }
   updateHighlights();
   if (!id) return;
   const card = document.querySelector(`.thread-card[data-thread-id="${CSS.escape(id)}"]`);
@@ -846,6 +899,30 @@ function setActiveThread(id) {
     if (node) node.scrollIntoView({ block: "center", behavior: "smooth" });
   }
 }
+function setRailCollapsed(collapsed) {
+  state.railCollapsed = collapsed;
+  rail.classList.toggle("collapsed", collapsed);
+  const btn = $("rail-toggle");
+  btn.classList.toggle("active", !collapsed);
+  btn.setAttribute("aria-expanded", String(!collapsed));
+}
+var SUN_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></svg>`;
+var MOON_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z"/></svg>`;
+function applyTheme(theme, persist = true) {
+  state.theme = theme;
+  document.documentElement.dataset.theme = theme;
+  const btn = $("theme-toggle");
+  btn.innerHTML = theme === "dark" ? SUN_ICON : MOON_ICON;
+  const label = theme === "dark" ? "Switch to light theme" : "Switch to dark theme";
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  if (persist) {
+    try {
+      localStorage.setItem("mdreview-theme", theme);
+    } catch {
+    }
+  }
+}
 function updateHighlights() {
   const anyWindow = window;
   const cssHighlights = anyWindow.CSS?.highlights;
@@ -855,17 +932,100 @@ function updateHighlights() {
   for (const name of Array.from(cssHighlights.keys())) {
     if (String(name).startsWith("mdreview-")) cssHighlights.delete(name);
   }
+  const dark = state.theme === "dark";
   for (const th of state.threads) {
     if (th.status === "resolved" || th.anchor.unanchored) continue;
     const ranges = sourceRangeToDomRanges(article, state.doc.map, th.anchor.start, th.anchor.end);
     if (ranges.length === 0) continue;
     const color = threadColor(th.id);
     const active = th.id === state.activeThreadId;
+    const hover = th.id === state.hoverThreadId;
     const name = `mdreview-${th.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
     cssHighlights.set(name, new HighlightCtor(...ranges));
-    highlightStyle.textContent += `::highlight(${name}) { background-color: ${hexToRgba(color, active ? 0.42 : 0.22)}; }
+    const fillAlpha = active ? dark ? 0.46 : 0.34 : hover ? dark ? 0.38 : 0.28 : dark ? 0.24 : 0.17;
+    const lineAlpha = active ? 0.95 : hover ? 0.85 : dark ? 0.75 : 0.6;
+    const thick = active ? 3 : hover ? 2.5 : 2;
+    highlightStyle.textContent += `::highlight(${name}) { background-color: ${hexToRgba(color, fillAlpha)}; text-decoration-line: underline; text-decoration-style: solid; text-decoration-color: ${hexToRgba(color, lineAlpha)}; text-decoration-thickness: ${thick}px; text-decoration-skip-ink: none; }
 `;
   }
+}
+function rangeAtPoint(x, y) {
+  const anyDoc = document;
+  if (typeof anyDoc.caretRangeFromPoint === "function") {
+    return anyDoc.caretRangeFromPoint(x, y);
+  }
+  if (typeof anyDoc.caretPositionFromPoint === "function") {
+    const pos = anyDoc.caretPositionFromPoint(x, y);
+    if (!pos) return null;
+    const range = document.createRange();
+    range.setStart(pos.offsetNode, pos.offset);
+    range.collapse(true);
+    return range;
+  }
+  return null;
+}
+function threadAtPoint(x, y) {
+  if (!state.doc) return null;
+  const under = document.elementFromPoint(x, y);
+  if (!under || !article.contains(under) || !under.closest("[data-leaf]")) return null;
+  const range = rangeAtPoint(x, y);
+  if (!range || !article.contains(range.startContainer)) return null;
+  const src = pointToSource(article, state.doc.map, range.startContainer, range.startOffset);
+  if (src === null) return null;
+  return state.threads.find((t) => t.status === "open" && !t.anchor.unanchored && src >= t.anchor.start && src <= t.anchor.end) || null;
+}
+function hideHighlightHover() {
+  if (state.hoverThreadId !== null) {
+    state.hoverThreadId = null;
+    updateHighlights();
+  }
+  article.classList.remove("over-highlight");
+  tooltip.hidden = true;
+}
+function renderHighlightTooltip(th) {
+  tooltip.innerHTML = "";
+  const head = el("div", "hl-tip-head");
+  const dot = el("span", "hl-tip-dot");
+  dot.style.background = threadColor(th.id);
+  head.appendChild(dot);
+  head.appendChild(el("span", "", th.status === "resolved" ? "Resolved comment" : "Comment"));
+  head.appendChild(el("span", "hl-tip-hint", state.closedThreads.has(th.id) ? "Click to open" : "Click to focus"));
+  tooltip.appendChild(head);
+  tooltip.appendChild(el("div", "hl-tip-quote", th.anchor.quote || "Highlighted passage"));
+  const last = th.messages[th.messages.length - 1];
+  const preview = last && last.body || "";
+  if (preview) {
+    const clean = preview.replace(/[#*`>_~[\]()]/g, " ").replace(/\s+/g, " ").trim().slice(0, 150);
+    if (clean) tooltip.appendChild(el("div", "hl-tip-body", clean));
+  }
+}
+function handleArticleMouseMove(ev) {
+  if (!state.doc) return;
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed) {
+    hideHighlightHover();
+    return;
+  }
+  const hit = threadAtPoint(ev.clientX, ev.clientY);
+  const hitId = hit ? hit.id : null;
+  if (hitId !== state.hoverThreadId) {
+    state.hoverThreadId = hitId;
+    updateHighlights();
+  }
+  article.classList.toggle("over-highlight", !!hit);
+  if (!hit) {
+    tooltip.hidden = true;
+    return;
+  }
+  renderHighlightTooltip(hit);
+  tooltip.hidden = false;
+  const rect = tooltip.getBoundingClientRect();
+  let left = ev.clientX + 14;
+  let top = ev.clientY + 16;
+  if (left + rect.width > window.innerWidth - 8) left = Math.max(8, ev.clientX - rect.width - 14);
+  if (top + rect.height > window.innerHeight - 8) top = Math.max(8, ev.clientY - rect.height - 16);
+  tooltip.style.left = `${left}px`;
+  tooltip.style.top = `${top}px`;
 }
 function hidePopover() {
   popover.hidden = true;
@@ -878,6 +1038,7 @@ function handleSelection() {
     hidePopover();
     return;
   }
+  hideHighlightHover();
   const range = sel.getRangeAt(0);
   const resolved = selectionToSource(article, state.doc.map, range);
   if (!resolved) {
@@ -970,6 +1131,9 @@ function setupListeners() {
   $("outline-toggle").onclick = () => {
     $("outline").classList.toggle("collapsed");
   };
+  $("theme-toggle").onclick = () => applyTheme(state.theme === "dark" ? "light" : "dark");
+  $("rail-toggle").onclick = () => setRailCollapsed(!state.railCollapsed);
+  $("rail-close").onclick = () => setRailCollapsed(true);
   $("modal-close").onclick = () => closeModal();
   modal.addEventListener("click", (ev) => {
     if (ev.target === modal) closeModal();
@@ -982,15 +1146,16 @@ function setupListeners() {
   });
   article.addEventListener("mouseup", () => window.setTimeout(handleSelection, 0));
   article.addEventListener("keyup", () => window.setTimeout(handleSelection, 0));
+  article.addEventListener("mousemove", handleArticleMouseMove);
+  article.addEventListener("mouseleave", hideHighlightHover);
+  docScroll.addEventListener("scroll", () => {
+    if (!tooltip.hidden || state.hoverThreadId !== null) hideHighlightHover();
+  });
   article.addEventListener("click", (ev) => {
     const sel = window.getSelection();
     if (sel && !sel.isCollapsed) return;
     if (!state.doc) return;
-    const anyDoc = document;
-    let range = null;
-    if (typeof anyDoc.caretRangeFromPoint === "function") {
-      range = anyDoc.caretRangeFromPoint(ev.clientX, ev.clientY);
-    }
+    const range = rangeAtPoint(ev.clientX, ev.clientY);
     if (!range) return;
     const src = pointToSource(article, state.doc.map, range.startContainer, range.startOffset);
     if (src === null) return;

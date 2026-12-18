@@ -1,0 +1,806 @@
+package session
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"mdreview/internal/anchor"
+	"mdreview/internal/store"
+)
+
+func TestBuildPromptShape(t *testing.T) {
+	a := anchor.Anchor{
+		Quote:  "the id is the first letter of the name",
+		Prefix: "\n\nTo store the user in the database, ",
+		Suffix: " from the user credentials.",
+	}
+	got := BuildPrompt("/abs/path/to/doc.md", a, "Use the full name instead.")
+	want := "Document: /abs/path/to/doc.md\n" +
+		"Highlighted: the id is the first letter of the name\n" +
+		"Context: [...] To store the user in the database, the id is the first letter of the name from the user credentials. [...]\n" +
+		"Comment: Use the full name instead.\n\n" +
+		"Reply in this session. Edit the document only if the comment calls for a change."
+	if got != want {
+		t.Errorf("prompt mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
+type testEnv struct {
+	mgr     *Manager
+	st      *store.Store
+	fb      *fakeBackend
+	sess    *store.Session
+	docPath string
+	repoDir string
+	dataDir string
+	ctx     context.Context
+
+	noticeMu  sync.Mutex
+	notices   []Notice
+	closeOnce sync.Once
+}
+
+func startEnvAt(t *testing.T, dataDir, repoDir, docPath string, fb *fakeBackend) *testEnv {
+	t.Helper()
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &testEnv{st: st, fb: fb, docPath: docPath, repoDir: repoDir, dataDir: dataDir, ctx: context.Background()}
+	mgr := NewManager(Options{
+		Store:           st,
+		Backend:         fb,
+		PollInterval:    10 * time.Millisecond,
+		RunPollInterval: 5 * time.Millisecond,
+		OnEvent: func(n Notice) {
+			env.noticeMu.Lock()
+			env.notices = append(env.notices, n)
+			env.noticeMu.Unlock()
+		},
+	})
+	env.mgr = mgr
+	if err := mgr.Start(env.ctx); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := mgr.OpenSession(env.ctx, docPath, repoDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.sess = sess
+	t.Cleanup(func() { env.Close() })
+	return env
+}
+
+func newEnv(t *testing.T, content string) *testEnv {
+	t.Helper()
+	dataDir := t.TempDir()
+	repoDir := t.TempDir()
+	docPath := filepath.Join(repoDir, "doc.md")
+	if err := os.WriteFile(docPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return startEnvAt(t, dataDir, repoDir, docPath, newFakeBackend())
+}
+
+func (e *testEnv) Close() {
+	e.closeOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = e.mgr.Close(ctx)
+		_ = e.st.Close()
+	})
+}
+
+func (e *testEnv) selection(t *testing.T, content, sub string) Selection {
+	t.Helper()
+	i := bytes.Index([]byte(content), []byte(sub))
+	if i < 0 {
+		t.Fatalf("substring %q not found", sub)
+	}
+	return Selection{Start: i, End: i + len(sub)}
+}
+
+func (e *testEnv) thread(t *testing.T, id string) *ThreadView {
+	t.Helper()
+	tv, err := e.mgr.ThreadView(e.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tv
+}
+
+func (e *testEnv) queueState(itemID string) store.QueueItem {
+	it, _ := e.st.GetQueueItem(itemID)
+	if it == nil {
+		return store.QueueItem{}
+	}
+	return *it
+}
+
+func (e *testEnv) ocSessionID() string {
+	s, _ := e.st.GetSession(e.sess.ID)
+	if s == nil {
+		return ""
+	}
+	return s.OpenCodeSessionID
+}
+
+func TestQueueOrderFollowUpsOneSession(t *testing.T) {
+	content := "# Doc\n\nFirst alpha target one.\n\nSecond beta target two.\n\nThird gamma target three.\n"
+	env := newEnv(t, content)
+	sel1 := env.selection(t, content, "alpha target")
+	sel2 := env.selection(t, content, "beta target")
+	sel3 := env.selection(t, content, "gamma target")
+
+	th1, err := env.mgr.CreateComment(env.ctx, env.sess.ID, sel1, "Comment one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	th2, _ := env.mgr.CreateComment(env.ctx, env.sess.ID, sel2, "Comment two")
+	th3, _ := env.mgr.CreateComment(env.ctx, env.sess.ID, sel3, "Comment three")
+	item1, item2, item3 := th1.QueueItems[0], th2.QueueItems[0], th3.QueueItems[0]
+
+	waitFor(t, 2*time.Second, "first submit", func() bool { return env.fb.submitCount() == 1 })
+	ocID := env.fb.submittedCopy()[0].OCSessionID
+	if ocID == "" {
+		t.Fatal("no OpenCode session id")
+	}
+	if got := env.ocSessionID(); got != ocID {
+		t.Errorf("stored oc session %q != %q", got, ocID)
+	}
+	// Only the first item is active; the others stay queued.
+	if got := env.queueState(item1.ID).State; got != "running" {
+		t.Errorf("item1 state = %s", got)
+	}
+	if got := env.queueState(item2.ID).State; got != "queued" {
+		t.Errorf("item2 state = %s", got)
+	}
+	if got := env.queueState(item3.ID).State; got != "queued" {
+		t.Errorf("item3 state = %s", got)
+	}
+	p1 := env.fb.submittedCopy()[0]
+	if !strings.Contains(p1.Prompt, "Document: "+env.docPath) ||
+		!strings.Contains(p1.Prompt, "Highlighted: alpha target") ||
+		!strings.Contains(p1.Prompt, "Comment: Comment one") {
+		t.Errorf("prompt1 = %s", p1.Prompt)
+	}
+	env.fb.complete(ocID, item1.OpenCodeMessageID, "Answer one", nil)
+	waitFor(t, 2*time.Second, "item1 done", func() bool { return env.queueState(item1.ID).State == "done" })
+	tv1 := env.thread(t, th1.ID)
+	if len(tv1.Messages) != 2 || tv1.Messages[1].Author != "agent" || tv1.Messages[1].Body != "Answer one" {
+		t.Fatalf("thread1 messages = %+v", tv1.Messages)
+	}
+
+	waitFor(t, 2*time.Second, "second submit", func() bool { return env.fb.submitCount() == 2 })
+	subs := env.fb.submittedCopy()
+	if !strings.Contains(subs[1].Prompt, "Comment: Comment two") || subs[1].OCSessionID != ocID {
+		t.Errorf("prompt2 = %+v", subs[1])
+	}
+	env.fb.complete(ocID, item2.OpenCodeMessageID, "Answer two", nil)
+	waitFor(t, 2*time.Second, "item2 done", func() bool { return env.queueState(item2.ID).State == "done" })
+	waitFor(t, 2*time.Second, "third submit", func() bool { return env.fb.submitCount() == 3 })
+	env.fb.complete(ocID, item3.OpenCodeMessageID, "Answer three", nil)
+	waitFor(t, 2*time.Second, "item3 done", func() bool { return env.queueState(item3.ID).State == "done" })
+
+	// Follow-up in thread 1 continues the same OpenCode session.
+	follow, err := env.mgr.Reply(env.ctx, th1.ID, "Please expand.", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(follow.QueueItems) != 2 {
+		t.Fatalf("follow-up queue items = %+v", follow.QueueItems)
+	}
+	waitFor(t, 2*time.Second, "fourth submit", func() bool { return env.fb.submitCount() == 4 })
+	subs = env.fb.submittedCopy()
+	if subs[3].OCSessionID != ocID || !strings.Contains(subs[3].Prompt, "Comment: Please expand.") ||
+		!strings.Contains(subs[3].Prompt, "Highlighted: alpha target") {
+		t.Errorf("follow-up prompt = %+v", subs[3])
+	}
+	env.fb.complete(ocID, subs[3].MessageID, "Expanded answer", nil)
+	waitFor(t, 2*time.Second, "follow-up done", func() bool {
+		tv := env.thread(t, th1.ID)
+		return len(tv.QueueItems) == 2 && tv.QueueItems[1].State == "done"
+	})
+	tv1 = env.thread(t, th1.ID)
+	if len(tv1.Messages) != 4 || tv1.Messages[3].Body != "Expanded answer" {
+		t.Errorf("thread1 messages after follow-up = %+v", tv1.Messages)
+	}
+}
+
+// helpers to get the stable OpenCode message id from a QueueItemView.
+// (Store.QueueItem.OpenCodeMessageID is embedded in QueueItemView.)
+
+func TestStaleAnchorParksAndBlocksQueue(t *testing.T) {
+	content := "# Doc\n\nAlpha passage stays.\n\nBeta passage will be deleted.\n\nGamma passage replacement.\n"
+	env := newEnv(t, content)
+	gate := make(chan struct{})
+	var mu sync.Mutex
+	first := true
+	env.fb.OnEnsure = func(ctx context.Context, sid string) error {
+		mu.Lock()
+		f := first
+		first = false
+		mu.Unlock()
+		if f {
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	th1, err := env.mgr.CreateComment(env.ctx, env.sess.ID, env.selection(t, content, "Alpha passage"), "First")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wait until the worker is blocked in EnsureSession for item 1.
+	waitFor(t, time.Second, "ensure blocked", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return !first
+	})
+	th2, err := env.mgr.CreateComment(env.ctx, env.sess.ID, env.selection(t, content, "Beta passage will be deleted"), "Second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item2 := th2.QueueItems[0]
+	// External edit deletes the second passage before item 2 is dispatched.
+	edited := strings.Replace(content, "Beta passage will be deleted.", "Completely unrelated new text.", 1)
+	if err := os.WriteFile(env.docPath, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.mgr.SyncExternalNow(env.ctx, env.sess.ID); err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	waitFor(t, 2*time.Second, "first submitted", func() bool { return env.fb.submitCount() == 1 })
+	ocID := env.fb.submittedCopy()[0].OCSessionID
+	env.fb.complete(ocID, env.fb.submittedCopy()[0].MessageID, "First answer", nil)
+	waitFor(t, 2*time.Second, "item1 done", func() bool { return env.queueState(th1.QueueItems[0].ID).State == "done" })
+	// Item 2 cannot identify its highlight and is parked; it is not sent.
+	waitFor(t, 2*time.Second, "item2 needs_attention", func() bool { return env.queueState(item2.ID).State == "needs_attention" })
+	att := env.thread(t, th2.ID).QueueItems[0].Attention
+	if att == nil || att.Kind != "anchor" {
+		t.Fatalf("attention = %+v", att)
+	}
+	if env.fb.submitCount() != 1 {
+		t.Fatalf("stale item was sent: %+v", env.fb.submittedCopy())
+	}
+	// A later comment stays queued while the worker is parked.
+	th3, err := env.mgr.CreateComment(env.ctx, env.sess.ID, env.selection(t, edited, "Gamma passage"), "Third")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if env.fb.submitCount() != 1 {
+		t.Fatalf("later item bypassed parked item: %+v", env.fb.submittedCopy())
+	}
+	if got := env.queueState(th3.QueueItems[0].ID).State; got != "queued" {
+		t.Errorf("third state = %s, want queued", got)
+	}
+	// Edit the comment, re-anchor, and retry.
+	if err := env.mgr.EditQueueComment(env.ctx, item2.ID, "Second edited"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.mgr.ReanchorThread(env.ctx, th2.ID, env.selection(t, edited, "unrelated new text")); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.mgr.RetryQueueItem(env.ctx, item2.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "second submitted", func() bool { return env.fb.submitCount() == 2 })
+	subs := env.fb.submittedCopy()
+	if !strings.Contains(subs[1].Prompt, "Comment: Second edited") || !strings.Contains(subs[1].Prompt, "Highlighted: unrelated new text") {
+		t.Errorf("retried prompt = %s", subs[1].Prompt)
+	}
+	env.fb.complete(ocID, subs[1].MessageID, "Second answer", nil)
+	waitFor(t, 2*time.Second, "item2 done", func() bool { return env.queueState(item2.ID).State == "done" })
+	waitFor(t, 2*time.Second, "third submitted", func() bool { return env.fb.submitCount() == 3 })
+	env.fb.complete(ocID, env.fb.submittedCopy()[2].MessageID, "Third answer", nil)
+	waitFor(t, 2*time.Second, "third done", func() bool { return env.queueState(th3.QueueItems[0].ID).State == "done" })
+}
+
+func TestAgentEditRevisionsReanchorAndRestore(t *testing.T) {
+	content := "# Doc\n\n## Usage\n\nTo store the user in the database, the id is the first letter of the name from the user credentials.\n\nKeep this sentence unchanged.\n\nRemove this line.\n"
+	env := newEnv(t, content)
+	sel1 := env.selection(t, content, "the id is the first letter of the name")
+	sel2 := env.selection(t, content, "from the user credentials.")
+	sel3 := env.selection(t, content, "Remove this line.")
+	th1, err := env.mgr.CreateComment(env.ctx, env.sess.ID, sel1, "Use full name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	th2, _ := env.mgr.CreateComment(env.ctx, env.sess.ID, sel2, "Keep context")
+	th3, _ := env.mgr.CreateComment(env.ctx, env.sess.ID, sel3, "Delete?")
+	item1, item2, item3 := th1.QueueItems[0], th2.QueueItems[0], th3.QueueItems[0]
+
+	revs0, _ := env.mgr.ListRevisions(env.ctx, env.sess.ID)
+	if len(revs0) != 1 {
+		t.Fatalf("initial revisions = %d", len(revs0))
+	}
+	initialRev := revs0[0]
+
+	waitFor(t, 2*time.Second, "first submit", func() bool { return env.fb.submitCount() == 1 })
+	ocID := env.fb.submittedCopy()[0].OCSessionID
+	msg1 := env.fb.submittedCopy()[0].MessageID
+	env.fb.complete(ocID, msg1, "Renamed the id.", func() error {
+		data, err := os.ReadFile(env.docPath)
+		if err != nil {
+			return err
+		}
+		s := strings.Replace(string(data), "the id is the first letter of the name", "the identifier is user.name", 1)
+		s = strings.Replace(s, "Remove this line.\n", "", 1)
+		return os.WriteFile(env.docPath, []byte(s), 0o644)
+	})
+	waitFor(t, 2*time.Second, "item1 done", func() bool { return env.queueState(item1.ID).State == "done" })
+
+	revs, _ := env.mgr.ListRevisions(env.ctx, env.sess.ID)
+	if len(revs) != 2 {
+		t.Fatalf("revisions after edit = %+v", revs)
+	}
+	newRev := revs[0]
+	if newRev.Source != "agent" || newRev.ProducingQueueItemID != item1.ID || newRev.ParentID != initialRev.ID {
+		t.Errorf("agent revision = %+v", newRev)
+	}
+	item1After := env.queueState(item1.ID)
+	if item1After.ResultRevisionID != newRev.ID {
+		t.Errorf("item result revision = %q, want %q", item1After.ResultRevisionID, newRev.ID)
+	}
+	tv1 := env.thread(t, th1.ID)
+	if len(tv1.Messages) < 2 || tv1.Messages[1].Author != "agent" || tv1.Messages[1].Body != "Renamed the id." || tv1.Messages[1].RevisionID != newRev.ID {
+		t.Errorf("agent message = %+v", tv1.Messages)
+	}
+	if !strings.Contains(tv1.Anchor.Quote, "identifier") || tv1.Anchor.Unanchored {
+		t.Errorf("producing thread anchor = %+v", tv1.Anchor)
+	}
+	if tv1.Anchor.Revision != newRev.ID || tv1.LastResolvedRevision != newRev.ID {
+		t.Errorf("producing thread resolution revision = %q / %q", tv1.Anchor.Revision, tv1.LastResolvedRevision)
+	}
+	// Unchanged passage moves with the edit.
+	tv2 := env.thread(t, th2.ID)
+	if tv2.Anchor.Quote != "from the user credentials." || tv2.Anchor.Unanchored {
+		t.Errorf("unchanged thread anchor = %+v", tv2.Anchor)
+	}
+	// Deleted passage is unanchored until restored.
+	tv3 := env.thread(t, th3.ID)
+	if !tv3.Anchor.Unanchored || tv3.Anchor.Quote != "Remove this line." {
+		t.Errorf("deleted thread anchor = %+v", tv3.Anchor)
+	}
+
+	// The later queued comment sees the edited document in its prompt.
+	waitFor(t, 2*time.Second, "second submit", func() bool { return env.fb.submitCount() == 2 })
+	subs := env.fb.submittedCopy()
+	if !strings.Contains(subs[1].Prompt, "identifier") || !strings.Contains(subs[1].Prompt, "Highlighted: from the user credentials.") {
+		t.Errorf("second prompt did not see edit:\n%s", subs[1].Prompt)
+	}
+	waitFor(t, 2*time.Second, "item2 running", func() bool { return env.queueState(item2.ID).State == "running" })
+	if got := env.queueState(item2.ID).BaseRevisionID; got != newRev.ID {
+		t.Errorf("item2 base revision = %q, want %q", got, newRev.ID)
+	}
+	env.fb.complete(ocID, subs[1].MessageID, "Context kept.", nil)
+	waitFor(t, 2*time.Second, "item2 done", func() bool { return env.queueState(item2.ID).State == "done" })
+	// Item 3 is anchored against deleted text and parks.
+	waitFor(t, 2*time.Second, "item3 parked", func() bool { return env.queueState(item3.ID).State == "needs_attention" })
+	if env.fb.submitCount() != 2 {
+		t.Errorf("deleted-text item was sent")
+	}
+
+	// Diff detail for the revision.
+	detail, err := env.mgr.RevisionDetail(env.ctx, env.sess.ID, newRev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(detail.Content, "user.name") {
+		t.Errorf("revision content = %q", detail.Content)
+	}
+	sawAdd, sawRemove := false, false
+	for _, l := range detail.Diff {
+		if l.Kind == "add" && strings.Contains(l.Text, "user.name") {
+			sawAdd = true
+		}
+		if l.Kind == "remove" && strings.Contains(l.Text, "first letter") {
+			sawRemove = true
+		}
+	}
+	if !sawAdd || !sawRemove {
+		t.Errorf("diff = %+v", detail.Diff)
+	}
+
+	// Restore the initial revision: writes old contents as a new revision,
+	// re-anchors threads and leaves the OpenCode session alone.
+	restored, err := env.mgr.RestoreRevision(env.ctx, env.sess.ID, initialRev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.ID == initialRev.ID || restored.RestoredFromID != initialRev.ID || restored.Source != "external" {
+		t.Errorf("restore revision = %+v", restored)
+	}
+	disk, _ := os.ReadFile(env.docPath)
+	if string(disk) != content {
+		t.Errorf("restored file differs:\n%s", disk)
+	}
+	if got := env.ocSessionID(); got != ocID {
+		t.Errorf("OpenCode session changed on restore: %q -> %q", ocID, got)
+	}
+	tv1 = env.thread(t, th1.ID)
+	tv3 = env.thread(t, th3.ID)
+	if tv1.Anchor.Quote != "the id is the first letter of the name" || tv1.Anchor.Unanchored {
+		t.Errorf("thread1 after restore = %+v", tv1.Anchor)
+	}
+	if tv3.Anchor.Quote != "Remove this line." || tv3.Anchor.Unanchored || tv3.Anchor.Revision != restored.ID {
+		t.Errorf("thread3 after restore = %+v", tv3.Anchor)
+	}
+	// Retry the parked item; it now runs against the restored document.
+	if err := env.mgr.RetryQueueItem(env.ctx, item3.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "third submit", func() bool { return env.fb.submitCount() == 3 })
+	subs = env.fb.submittedCopy()
+	if !strings.Contains(subs[2].Prompt, "Highlighted: Remove this line.") || subs[2].OCSessionID != ocID {
+		t.Errorf("post-restore prompt = %s", subs[2].Prompt)
+	}
+	env.fb.complete(ocID, subs[2].MessageID, "Done.", nil)
+	waitFor(t, 2*time.Second, "item3 done", func() bool { return env.queueState(item3.ID).State == "done" })
+}
+
+func TestExternalEditCommentsSurviveRestart(t *testing.T) {
+	content := "Hello target world.\n"
+	env := newEnv(t, content)
+	th, err := env.mgr.CreateComment(env.ctx, env.sess.ID, Selection{Start: 6, End: 12}, "About target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "submit", func() bool { return env.fb.submitCount() == 1 })
+	ocID := env.fb.submittedCopy()[0].OCSessionID
+	env.fb.complete(ocID, env.fb.submittedCopy()[0].MessageID, "Reply", nil)
+	waitFor(t, 2*time.Second, "done", func() bool { return env.queueState(th.QueueItems[0].ID).State == "done" })
+
+	// External edit inserts text before the quote.
+	edited := "Hello big target world.\n"
+	if err := os.WriteFile(env.docPath, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.mgr.SyncExternalNow(env.ctx, env.sess.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, time.Second, "external revision", func() bool {
+		revs, _ := env.mgr.ListRevisions(env.ctx, env.sess.ID)
+		return len(revs) == 2
+	})
+	tv := env.thread(t, th.ID)
+	if tv.Anchor.Quote != "target" || tv.Anchor.Unanchored || tv.Anchor.Start != bytes.Index([]byte(edited), []byte("target")) {
+		t.Errorf("anchor after external edit = %+v", tv.Anchor)
+	}
+	if len(tv.Messages) != 2 {
+		t.Errorf("messages = %+v", tv.Messages)
+	}
+	revs, _ := env.mgr.ListRevisions(env.ctx, env.sess.ID)
+	if len(revs) != 2 || revs[0].Source != "external" {
+		t.Errorf("revisions = %+v", revs)
+	}
+
+	// Close and reopen the application: same session and comments return.
+	sessID := env.sess.ID
+	env.Close()
+	fb2 := newFakeBackend()
+	env2 := startEnvAt(t, env.dataDir, env.repoDir, env.docPath, fb2)
+
+	// Reopening another document starts a different session.
+	otherPath := filepath.Join(env.repoDir, "other.md")
+	_ = os.WriteFile(otherPath, []byte("Other.\n"), 0o644)
+	other, err := env2.mgr.OpenSession(env2.ctx, otherPath, env.repoDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.ID == sessID {
+		t.Error("different document reused session")
+	}
+
+	reopened, err := env2.mgr.OpenSession(env2.ctx, env.docPath, env.repoDir, nil)
+	if err != nil || reopened.ID != sessID {
+		t.Fatalf("reopened = %+v %v", reopened, err)
+	}
+	threads, err := env2.mgr.ListThreads(env2.ctx, sessID)
+	if err != nil || len(threads) != 1 || threads[0].ID != th.ID {
+		t.Fatalf("threads after restart = %+v %v", threads, err)
+	}
+	if threads[0].Anchor.Quote != "target" || len(threads[0].Messages) != 2 {
+		t.Errorf("thread after restart = %+v", threads[0])
+	}
+	view, err := env2.mgr.ViewDocument(env2.ctx, sessID)
+	if err != nil || !strings.Contains(view.HTML, "big") || len(view.Map.Leaves) == 0 {
+		t.Errorf("document view after restart: %+v %v", view, err)
+	}
+}
+
+func TestRestartReconciliation(t *testing.T) {
+	content := "Hello target world.\n"
+	// Run completes while the application is down.
+	t.Run("completed while down", func(t *testing.T) {
+		env := newEnv(t, content)
+		th, _ := env.mgr.CreateComment(env.ctx, env.sess.ID, Selection{Start: 6, End: 12}, "Question")
+		item := th.QueueItems[0].ID
+		waitFor(t, 2*time.Second, "submit", func() bool { return env.fb.submitCount() == 1 })
+		sub := env.fb.submittedCopy()[0]
+		env.Close()
+		env.fb.complete(sub.OCSessionID, sub.MessageID, "Late answer", nil)
+		// Reopen the same DB with the same backend.
+		fb := env.fb
+		env2 := startEnvAt(t, env.dataDir, env.repoDir, env.docPath, fb)
+		waitFor(t, 2*time.Second, "reconciled done", func() bool {
+			it, _ := env2.st.GetQueueItem(item)
+			return it != nil && it.State == "done"
+		})
+		if fb.submitCount() != 1 {
+			t.Errorf("reconcile resent prompt; submits = %d", fb.submitCount())
+		}
+		tv := env2.thread(t, th.ID)
+		if len(tv.Messages) != 2 || tv.Messages[1].Body != "Late answer" {
+			t.Errorf("messages = %+v", tv.Messages)
+		}
+	})
+
+	// Still running on restart: resume following without resending.
+	t.Run("still running resumes", func(t *testing.T) {
+		env := newEnv(t, content)
+		th, _ := env.mgr.CreateComment(env.ctx, env.sess.ID, Selection{Start: 6, End: 12}, "Question")
+		item := th.QueueItems[0].ID
+		waitFor(t, 2*time.Second, "submit", func() bool { return env.fb.submitCount() == 1 })
+		sub := env.fb.submittedCopy()[0]
+		env.Close()
+		fb := env.fb
+		env2 := startEnvAt(t, env.dataDir, env.repoDir, env.docPath, fb)
+		time.Sleep(60 * time.Millisecond)
+		it, _ := env2.st.GetQueueItem(item)
+		if it.State != "running" || fb.submitCount() != 1 {
+			t.Fatalf("item state=%s submits=%d", it.State, fb.submitCount())
+		}
+		fb.complete(sub.OCSessionID, sub.MessageID, "Resumed answer", nil)
+		waitFor(t, 2*time.Second, "resumed done", func() bool {
+			it, _ := env2.st.GetQueueItem(item)
+			return it != nil && it.State == "done"
+		})
+		tv := env2.thread(t, th.ID)
+		if len(tv.Messages) != 2 || tv.Messages[1].Body != "Resumed answer" {
+			t.Errorf("messages = %+v", tv.Messages)
+		}
+	})
+
+	// Server no longer has the run: failed, retry resends the same stable id.
+	t.Run("missing on server fails and retries idempotently", func(t *testing.T) {
+		env := newEnv(t, content)
+		th, _ := env.mgr.CreateComment(env.ctx, env.sess.ID, Selection{Start: 6, End: 12}, "Question")
+		item := th.QueueItems[0].ID
+		waitFor(t, 2*time.Second, "submit", func() bool { return env.fb.submitCount() == 1 })
+		sub := env.fb.submittedCopy()[0]
+		env.Close()
+		fb := env.fb
+		fb.forget(sub.OCSessionID, sub.MessageID)
+		env2 := startEnvAt(t, env.dataDir, env.repoDir, env.docPath, fb)
+		waitFor(t, 2*time.Second, "failed", func() bool {
+			it, _ := env2.st.GetQueueItem(item)
+			return it != nil && it.State == "failed"
+		})
+		failed, _ := env2.st.GetQueueItem(item)
+		if failed.Error == "" || failed.OpenCodeMessageID != sub.MessageID {
+			t.Errorf("failed item = %+v", failed)
+		}
+		if err := env2.mgr.RetryQueueItem(env2.ctx, item); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 2*time.Second, "retry submitted", func() bool { return fb.submitCount() == 2 })
+		subs := fb.submittedCopy()
+		if subs[1].MessageID != sub.MessageID || subs[1].Prompt != subs[0].Prompt {
+			t.Errorf("retry used different stable id or prompt: %+v vs %+v", subs[1], subs[0])
+		}
+		fb.complete(sub.OCSessionID, sub.MessageID, "Retried answer", nil)
+		waitFor(t, 2*time.Second, "retry done", func() bool {
+			it, _ := env2.st.GetQueueItem(item)
+			return it != nil && it.State == "done"
+		})
+	})
+}
+
+func TestPermissionParkAndResume(t *testing.T) {
+	content := "Hello target world.\n"
+	env := newEnv(t, content)
+	th1, _ := env.mgr.CreateComment(env.ctx, env.sess.ID, Selection{Start: 6, End: 12}, "One")
+	th2, _ := env.mgr.CreateComment(env.ctx, env.sess.ID, Selection{Start: 13, End: 18}, "Two")
+	item1, item2 := th1.QueueItems[0].ID, th2.QueueItems[0].ID
+	waitFor(t, 2*time.Second, "submit1", func() bool { return env.fb.submitCount() == 1 })
+	sub := env.fb.submittedCopy()[0]
+	env.fb.setPerms(sub.OCSessionID, []PermissionRequest{{ID: "per_1", SessionID: sub.OCSessionID, Action: "edit", Resources: []string{"doc.md"}, Message: "Run edit?"}})
+	waitFor(t, 2*time.Second, "parked permission", func() bool { return env.queueState(item1).State == "needs_attention" })
+	tv := env.thread(t, th1.ID)
+	att := tv.QueueItems[0].Attention
+	if att == nil || att.Kind != "permission" || len(att.Permissions) != 1 || att.Permissions[0].Action != "edit" {
+		t.Fatalf("attention = %+v", att)
+	}
+	if _, err := os.Stat(env.docPath); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if env.fb.submitCount() != 1 {
+		t.Fatal("second item ran while permission parked")
+	}
+	replied := make(chan bool, 2)
+	env.fb.OnReply = func(ocSessionID, requestID string, allow bool) { replied <- allow }
+	if err := env.mgr.RetryQueueItem(env.ctx, item1); err != ErrNeedsPermission {
+		t.Errorf("RetryQueueItem on permission park err = %v", err)
+	}
+	if err := env.mgr.RespondPermission(env.ctx, item1, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case allow := <-replied:
+		if !allow {
+			t.Error("reply was reject, want allow")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("backend permission reply not called")
+	}
+	waitFor(t, 2*time.Second, "resumed running", func() bool { return env.queueState(item1).State == "running" })
+	env.fb.complete(sub.OCSessionID, sub.MessageID, "Allowed answer", nil)
+	waitFor(t, 2*time.Second, "item1 done", func() bool { return env.queueState(item1).State == "done" })
+	waitFor(t, 2*time.Second, "submit2", func() bool { return env.fb.submitCount() == 2 })
+	env.fb.complete(sub.OCSessionID, env.fb.submittedCopy()[1].MessageID, "Two answer", nil)
+	waitFor(t, 2*time.Second, "item2 done", func() bool { return env.queueState(item2).State == "done" })
+}
+
+func TestFailedItemRetry(t *testing.T) {
+	content := "Hello target world.\n"
+	env := newEnv(t, content)
+	failFirst := true
+	var mu sync.Mutex
+	env.fb.OnSubmit = func(ctx context.Context, p submittedPrompt) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if failFirst {
+			failFirst = false
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	th, _ := env.mgr.CreateComment(env.ctx, env.sess.ID, Selection{Start: 6, End: 12}, "Question")
+	item := th.QueueItems[0].ID
+	waitFor(t, 2*time.Second, "failed", func() bool { return env.queueState(item).State == "failed" })
+	tv := env.thread(t, th.ID)
+	if tv.QueueItems[0].State != "failed" || tv.QueueItems[0].Error == "" {
+		t.Errorf("failed view = %+v", tv.QueueItems[0])
+	}
+	if env.fb.submitCount() != 0 {
+		t.Errorf("failed submit was recorded")
+	}
+	firstMsgID := env.queueState(item).OpenCodeMessageID
+	if err := env.mgr.RetryQueueItem(env.ctx, item); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "retry submitted", func() bool { return env.fb.submitCount() == 1 })
+	sub := env.fb.submittedCopy()[0]
+	if sub.MessageID != firstMsgID {
+		t.Errorf("retry msg id %q != %q", sub.MessageID, firstMsgID)
+	}
+	env.fb.complete(sub.OCSessionID, sub.MessageID, "OK", nil)
+	waitFor(t, 2*time.Second, "done", func() bool { return env.queueState(item).State == "done" })
+	tv = env.thread(t, th.ID)
+	if len(tv.Messages) != 2 || tv.Messages[1].Body != "OK" {
+		t.Errorf("messages = %+v", tv.Messages)
+	}
+}
+
+func TestExternalEditDuringRunCollectedInPostRunSnapshot(t *testing.T) {
+	content := "Hello target world.\n"
+	env := newEnv(t, content)
+	th, err := env.mgr.CreateComment(env.ctx, env.sess.ID, Selection{Start: 6, End: 12}, "Question")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := th.QueueItems[0]
+	waitFor(t, 2*time.Second, "submit", func() bool { return env.fb.submitCount() == 1 })
+	// External edit while the item is running is not fed to anchor resolution.
+	edited := "During run.\n\nHello target universe.\n"
+	if err := os.WriteFile(env.docPath, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Explicit sync is skipped while an item is active, and the watcher too.
+	changed, err := env.mgr.SyncExternalNow(env.ctx, env.sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Error("SyncExternalNow recorded a revision during an active run")
+	}
+	time.Sleep(40 * time.Millisecond)
+	revsBefore, _ := env.mgr.ListRevisions(env.ctx, env.sess.ID)
+	if len(revsBefore) != 1 {
+		t.Fatalf("external edit during run created a separate revision: %+v", revsBefore)
+	}
+	// Agent finishes without editing the file itself.
+	env.fb.complete(env.fb.submittedCopy()[0].OCSessionID, env.fb.submittedCopy()[0].MessageID, "Answered", nil)
+	waitFor(t, 2*time.Second, "done", func() bool { return env.queueState(item.ID).State == "done" })
+	revs, _ := env.mgr.ListRevisions(env.ctx, env.sess.ID)
+	if len(revs) != 2 {
+		t.Fatalf("revisions after run = %+v", revs)
+	}
+	post := revs[0]
+	if post.Source != "agent" || post.ProducingQueueItemID != item.ID {
+		t.Errorf("post-run revision = %+v", post)
+	}
+	snap, err := env.st.GetSnapshot(post.ContentHash)
+	if err != nil || string(snap) != edited {
+		t.Errorf("post-run snapshot = %q (%v), want external edit included", snap, err)
+	}
+	if got := env.queueState(item.ID).ResultRevisionID; got != post.ID {
+		t.Errorf("result revision = %q, want %q", got, post.ID)
+	}
+}
+
+func TestPathsWithSpaces(t *testing.T) {
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo with spaces")
+	if err := os.MkdirAll(filepath.Join(repoDir, "sub dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	docPath := filepath.Join(repoDir, "sub dir", "my doc.md")
+	content := "Hello target world.\n"
+	if err := os.WriteFile(docPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := startEnvAt(t, dataDir, repoDir, docPath, newFakeBackend())
+	th, err := env.mgr.CreateComment(env.ctx, env.sess.ID, Selection{Start: 6, End: 12}, "Question")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "submit", func() bool { return env.fb.submitCount() == 1 })
+	sub := env.fb.submittedCopy()[0]
+	if !strings.Contains(sub.Prompt, "Document: "+docPath) {
+		t.Errorf("prompt document path = %q", sub.Prompt)
+	}
+	env.fb.complete(sub.OCSessionID, sub.MessageID, "Answer", nil)
+	waitFor(t, 2*time.Second, "done", func() bool { return env.queueState(th.QueueItems[0].ID).State == "done" })
+	// Asset resolution also handles spaces.
+	asset := filepath.Join(repoDir, "sub dir", "img file.txt")
+	if err := os.WriteFile(asset, []byte("asset"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	abs, err := env.mgr.ResolveAsset(env.ctx, env.sess.ID, "img file.txt")
+	if err != nil || abs != asset {
+		t.Errorf("ResolveAsset = %q %v, want %q", abs, err, asset)
+	}
+}
+
+func TestThreadMessagesRenderedAsMarkdown(t *testing.T) {
+	env := newEnv(t, "Hello target world.\n")
+	th, err := env.mgr.CreateComment(env.ctx, env.sess.ID, Selection{Start: 6, End: 12}, "Explain `target` **please**")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(th.Messages) != 1 || !strings.Contains(th.Messages[0].HTML, "<code>target</code>") || !strings.Contains(th.Messages[0].HTML, "<strong>please</strong>") {
+		t.Fatalf("user message html = %+v", th.Messages)
+	}
+	waitFor(t, 2*time.Second, "submit", func() bool { return env.fb.submitCount() == 1 })
+	sub := env.fb.submittedCopy()[0]
+	env.fb.complete(sub.OCSessionID, sub.MessageID, "**Fixed** the line\nsecond line", nil)
+	waitFor(t, 2*time.Second, "done", func() bool { return env.queueState(th.QueueItems[0].ID).State == "done" })
+	tv, err := env.mgr.ThreadView(env.ctx, th.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tv.Messages) != 2 {
+		t.Fatalf("messages = %+v", tv.Messages)
+	}
+	agent := tv.Messages[1]
+	if !strings.Contains(agent.HTML, "<strong>Fixed</strong>") || !strings.Contains(agent.HTML, "<br") {
+		t.Errorf("agent message html = %q", agent.HTML)
+	}
+	if strings.Contains(agent.HTML, "**Fixed**") {
+		t.Errorf("agent message kept raw markdown: %q", agent.HTML)
+	}
+}

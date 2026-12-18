@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mdreview</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <button id="outline-toggle" class="icon-btn" title="Toggle outline" aria-label="Toggle outline">☰</button>
+      <div class="doc-title">
+        <span class="doc-path" id="doc-path"></span>
+        <span class="status-text" id="status-text"></span>
+      </div>
+      <div class="revision-control">
+        <label for="revision-select" class="muted-label">Revision</label>
+        <select id="revision-select"></select>
+        <button id="view-diff-btn" class="btn">View diff</button>
+        <button id="restore-btn" class="btn">Restore</button>
+      </div>
+    </header>
+    <div class="workspace">
+      <aside id="outline" class="outline-pane">
+        <div class="pane-header">
+          <span>Outline</span>
+        </div>
+        <nav id="outline-list" class="outline-list"></nav>
+      </aside>
+      <main id="doc-scroll" class="doc-scroll">
+        <article id="document" class="markdown-body"></article>
+      </main>
+      <aside id="rail" class="comment-rail">
+        <div class="pane-header">
+          <span>Comments</span>
+          <span id="thread-count" class="badge muted"></span>
+        </div>
+        <div id="threads" class="threads"></div>
+      </aside>
+    </div>
+  </div>
+  <div id="selection-popover" class="selection-popover" hidden></div>
+  <div id="modal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div id="modal-title" class="modal-title"></div>
+        <button id="modal-close" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+  <div id="toast" class="toast" hidden></div>
+  <style id="highlight-style"></style>
+  <script type="module" src="/static/main.js"></script>
+</body>
+</html>

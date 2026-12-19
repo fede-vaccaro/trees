@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="trees">
+  <rect width="32" height="32" rx="7" fill="#3384ff"/>
+  <g transform="translate(16 16) scale(0.86) translate(-16 -16)" fill="none">
+    <path d="M16 28.4V18.8M16 18.8 10.4 15.8M16 18.8l5.6-3M10.4 15.8 6 14.4M10.4 15.8V9M21.6 15.8l4.4-1.4M21.6 15.8V9M16 18.8V5.4" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="16" cy="5.4" r="2.8" fill="#ffffff"/>
+    <circle cx="10.4" cy="9" r="2.3" fill="#ffffff"/>
+    <circle cx="21.6" cy="9" r="2.3" fill="#ffffff"/>
+    <circle cx="6" cy="14.4" r="2.3" fill="#ffffff"/>
+    <circle cx="26" cy="14.4" r="2.3" fill="#ffffff"/>
+  </g>
+</svg>

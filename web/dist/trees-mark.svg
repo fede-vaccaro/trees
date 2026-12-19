@@ -1,6 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" role="img" aria-label="trees">
-  <path d="M16 28V17M16 17l-6.3-5.1M16 17l6.3-5.1M16 17v-6.8" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="16" cy="7" r="3.2" fill="currentColor"/>
-  <circle cx="7.6" cy="10.2" r="2.7" fill="currentColor"/>
-  <circle cx="24.4" cy="10.2" r="2.7" fill="currentColor"/>
+  <path d="M16 28.4V18.8M16 18.8 10.4 15.8M16 18.8l5.6-3M10.4 15.8 6 14.4M10.4 15.8V9M21.6 15.8l4.4-1.4M21.6 15.8V9M16 18.8V5.4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="16" cy="5.4" r="2.8" fill="currentColor"/>
+  <circle cx="10.4" cy="9" r="2.3" fill="currentColor"/>
+  <circle cx="21.6" cy="9" r="2.3" fill="currentColor"/>
+  <circle cx="6" cy="14.4" r="2.3" fill="currentColor"/>
+  <circle cx="26" cy="14.4" r="2.3" fill="currentColor"/>
 </svg>

@@ -720,6 +720,8 @@ const MOON_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" s
 function applyTheme(theme: "light" | "dark", persist = true): void {
   state.theme = theme;
   document.documentElement.dataset.theme = theme;
+  const favicon = document.getElementById("app-favicon");
+  if (favicon) favicon.setAttribute("href", `/static/trees-favicon-${theme}.svg`);
   const btn = $("theme-toggle");
   btn.innerHTML = theme === "dark" ? SUN_ICON : MOON_ICON;
   const label = theme === "dark" ? "Switch to light theme" : "Switch to dark theme";

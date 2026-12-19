@@ -118,6 +118,10 @@ h1, h2, h3, h4, h5, h6, .brand-name { font-family: var(--font-heading); }
   background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 18%, transparent), color-mix(in srgb, var(--violet) 14%, transparent));
   color: var(--accent);
 }
+.brand-mark-light { display: block; }
+.brand-mark-dark { display: none; }
+[data-theme="dark"] .brand-mark-light { display: none; }
+[data-theme="dark"] .brand-mark-dark { display: block; }
 .brand-name { font-weight: 700; font-size: 17px; letter-spacing: -0.01em; color: var(--heading); }
 .doc-title { display: flex; flex-direction: column; min-width: 0; flex: 1; padding-left: 6px; }
 .doc-path { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }

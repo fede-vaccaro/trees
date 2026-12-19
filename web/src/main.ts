@@ -29,6 +29,8 @@ interface State {
   revisions: Revision[];
   activeThreadId: string | null;
   hoverThreadId: string | null;
+  closedThreads: Set<string>;
+  openedResolved: Set<string>;
   railCollapsed: boolean;
   theme: "light" | "dark";
   reattachThreadId: string | null;
@@ -135,6 +137,8 @@ async function boot(): Promise<void> {
     revisions: [],
     activeThreadId: null,
     hoverThreadId: null,
+    closedThreads: new Set(),
+    openedResolved: new Set(),
     railCollapsed: false,
     theme: "light",
     reattachThreadId: null,
@@ -195,15 +199,25 @@ async function refreshAll(initial: boolean): Promise<void> {
   const docChanged = !state.doc || state.doc.contentHash !== doc.contentHash;
   const prevLatest = state.revisions.length ? state.revisions[0].id : "";
   const prevStatus = new Map(state.threads.map((t) => [t.id, t.status]));
+  const prevMessageCounts = new Map(state.threads.map((t) => [t.id, t.messages.length]));
   state.doc = doc;
   state.threads = threadsResp.threads;
   state.revisions = revsResp.revisions;
-  // A thread that just became resolved closes automatically; if it was the
-  // focused thread, drop focus so it cannot stay open by being active.
-  if (state.activeThreadId) {
-    const active = state.threads.find((t) => t.id === state.activeThreadId);
-    if (active && active.status === "resolved" && prevStatus.get(active.id) === "open") {
-      state.activeThreadId = null;
+  for (const th of state.threads) {
+    const prev = prevStatus.get(th.id);
+    if (prev === "open" && th.status === "resolved") {
+      // Resolving closes a comment automatically and drops focus.
+      state.openedResolved.delete(th.id);
+      if (state.activeThreadId === th.id) state.activeThreadId = null;
+    } else if (prev === "resolved" && th.status === "open") {
+      // Reopening opens it automatically.
+      state.closedThreads.delete(th.id);
+      state.openedResolved.delete(th.id);
+    }
+    const prevCount = prevMessageCounts.get(th.id);
+    if (prevCount !== undefined && th.messages.length > prevCount) {
+      // A new reply opens the comment automatically, even if it was collapsed.
+      state.closedThreads.delete(th.id);
     }
   }
   const newLatest = state.revisions.length ? state.revisions[0].id : "";
@@ -350,11 +364,25 @@ function renderThreads(): void {
   }
 }
 
+function updateThreadToggleButton(btn: HTMLButtonElement, closed: boolean): void {
+  btn.setAttribute("aria-expanded", String(!closed));
+  btn.title = closed ? "Open comment" : "Close comment";
+  btn.innerHTML = "";
+  const chevron = el("span", "thread-toggle-chevron", closed ? "▸" : "▾");
+  chevron.setAttribute("aria-hidden", "true");
+  btn.appendChild(chevron);
+  btn.appendChild(document.createTextNode(closed ? "Open" : "Close"));
+}
+
 // Comments open and close automatically: unresolved threads are open, resolved
-// threads are closed. Focusing a resolved thread (by clicking it) opens it so
-// its history can be inspected or reopened; leaving focus closes it again.
+// threads are closed, and new replies open their thread. The usual Open/Close
+// control on each card can still override that state manually.
 function isThreadClosed(th: ThreadView): boolean {
-  return th.status === "resolved" && state.activeThreadId !== th.id;
+  if (state.closedThreads.has(th.id)) return true;
+  if (th.status === "resolved") {
+    return !state.openedResolved.has(th.id) && state.activeThreadId !== th.id;
+  }
+  return false;
 }
 
 function applyThreadOpenState(): void {
@@ -365,7 +393,20 @@ function applyThreadOpenState(): void {
     card.classList.toggle("closed", closed);
     const body = card.querySelector<HTMLElement>(".thread-body");
     if (body) body.hidden = closed;
+    const btn = card.querySelector<HTMLButtonElement>(".thread-toggle");
+    if (btn) updateThreadToggleButton(btn, closed);
   }
+}
+
+function setThreadClosed(th: ThreadView, closed: boolean): void {
+  if (closed) {
+    state.closedThreads.add(th.id);
+    state.openedResolved.delete(th.id);
+  } else {
+    state.closedThreads.delete(th.id);
+    if (th.status === "resolved") state.openedResolved.add(th.id);
+  }
+  applyThreadOpenState();
 }
 
 function renderThreadCard(th: ThreadView): HTMLElement {
@@ -396,6 +437,14 @@ function renderThreadCard(th: ThreadView): HTMLElement {
   metaRow.appendChild(el("span", "thread-count-label", `${msgCount} message${msgCount === 1 ? "" : "s"}`));
   main.appendChild(metaRow);
   head.appendChild(main);
+  const toggleBtn = el("button", "thread-toggle");
+  toggleBtn.type = "button";
+  updateThreadToggleButton(toggleBtn, closed);
+  toggleBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    setThreadClosed(th, !isThreadClosed(th));
+  };
+  head.appendChild(toggleBtn);
   card.appendChild(head);
 
   const body = el("div", "thread-body");
@@ -420,8 +469,11 @@ function renderThreadCard(th: ThreadView): HTMLElement {
     try {
       await state.api.setThreadStatus(th.id, nextStatus);
       if (nextStatus === "resolved") {
+        state.openedResolved.delete(th.id);
         if (state.activeThreadId === th.id) state.activeThreadId = null;
       } else {
+        state.closedThreads.delete(th.id);
+        state.openedResolved.delete(th.id);
         state.activeThreadId = th.id;
       }
       await refreshAll(false);
@@ -687,8 +739,9 @@ function setActiveThread(id: string | null): void {
     card.classList.toggle("active", card.dataset.threadId === id);
   });
   if (id) {
-    // Focusing a thread reveals the comments rail; unresolved threads are
-    // already open, and a focused resolved thread opens for inspection.
+    // Focusing a thread opens it and reveals the comments rail; a focused
+    // resolved thread opens for inspection and closes again when unfocused.
+    state.closedThreads.delete(id);
     setRailCollapsed(false);
   }
   applyThreadOpenState();

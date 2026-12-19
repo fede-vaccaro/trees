@@ -375,6 +375,8 @@ async function boot() {
     revisions: [],
     activeThreadId: null,
     hoverThreadId: null,
+    closedThreads: /* @__PURE__ */ new Set(),
+    openedResolved: /* @__PURE__ */ new Set(),
     railCollapsed: false,
     theme: "light",
     reattachThreadId: null,
@@ -432,13 +434,22 @@ async function refreshAll(initial) {
   const docChanged = !state.doc || state.doc.contentHash !== doc.contentHash;
   const prevLatest = state.revisions.length ? state.revisions[0].id : "";
   const prevStatus = new Map(state.threads.map((t) => [t.id, t.status]));
+  const prevMessageCounts = new Map(state.threads.map((t) => [t.id, t.messages.length]));
   state.doc = doc;
   state.threads = threadsResp.threads;
   state.revisions = revsResp.revisions;
-  if (state.activeThreadId) {
-    const active = state.threads.find((t) => t.id === state.activeThreadId);
-    if (active && active.status === "resolved" && prevStatus.get(active.id) === "open") {
-      state.activeThreadId = null;
+  for (const th of state.threads) {
+    const prev = prevStatus.get(th.id);
+    if (prev === "open" && th.status === "resolved") {
+      state.openedResolved.delete(th.id);
+      if (state.activeThreadId === th.id) state.activeThreadId = null;
+    } else if (prev === "resolved" && th.status === "open") {
+      state.closedThreads.delete(th.id);
+      state.openedResolved.delete(th.id);
+    }
+    const prevCount = prevMessageCounts.get(th.id);
+    if (prevCount !== void 0 && th.messages.length > prevCount) {
+      state.closedThreads.delete(th.id);
     }
   }
   const newLatest = state.revisions.length ? state.revisions[0].id : "";
@@ -567,8 +578,21 @@ function renderThreads() {
     container.appendChild(renderThreadCard(th));
   }
 }
+function updateThreadToggleButton(btn, closed) {
+  btn.setAttribute("aria-expanded", String(!closed));
+  btn.title = closed ? "Open comment" : "Close comment";
+  btn.innerHTML = "";
+  const chevron = el("span", "thread-toggle-chevron", closed ? "\u25B8" : "\u25BE");
+  chevron.setAttribute("aria-hidden", "true");
+  btn.appendChild(chevron);
+  btn.appendChild(document.createTextNode(closed ? "Open" : "Close"));
+}
 function isThreadClosed(th) {
-  return th.status === "resolved" && state.activeThreadId !== th.id;
+  if (state.closedThreads.has(th.id)) return true;
+  if (th.status === "resolved") {
+    return !state.openedResolved.has(th.id) && state.activeThreadId !== th.id;
+  }
+  return false;
 }
 function applyThreadOpenState() {
   for (const th of state.threads) {
@@ -578,7 +602,19 @@ function applyThreadOpenState() {
     card.classList.toggle("closed", closed);
     const body = card.querySelector(".thread-body");
     if (body) body.hidden = closed;
+    const btn = card.querySelector(".thread-toggle");
+    if (btn) updateThreadToggleButton(btn, closed);
   }
+}
+function setThreadClosed(th, closed) {
+  if (closed) {
+    state.closedThreads.add(th.id);
+    state.openedResolved.delete(th.id);
+  } else {
+    state.closedThreads.delete(th.id);
+    if (th.status === "resolved") state.openedResolved.add(th.id);
+  }
+  applyThreadOpenState();
 }
 function renderThreadCard(th) {
   const card = el("div", "thread-card");
@@ -606,6 +642,14 @@ function renderThreadCard(th) {
   metaRow.appendChild(el("span", "thread-count-label", `${msgCount} message${msgCount === 1 ? "" : "s"}`));
   main.appendChild(metaRow);
   head.appendChild(main);
+  const toggleBtn = el("button", "thread-toggle");
+  toggleBtn.type = "button";
+  updateThreadToggleButton(toggleBtn, closed);
+  toggleBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    setThreadClosed(th, !isThreadClosed(th));
+  };
+  head.appendChild(toggleBtn);
   card.appendChild(head);
   const body = el("div", "thread-body");
   body.hidden = closed;
@@ -628,8 +672,11 @@ function renderThreadCard(th) {
     try {
       await state.api.setThreadStatus(th.id, nextStatus);
       if (nextStatus === "resolved") {
+        state.openedResolved.delete(th.id);
         if (state.activeThreadId === th.id) state.activeThreadId = null;
       } else {
+        state.closedThreads.delete(th.id);
+        state.openedResolved.delete(th.id);
         state.activeThreadId = th.id;
       }
       await refreshAll(false);
@@ -880,6 +927,7 @@ function setActiveThread(id) {
     card2.classList.toggle("active", card2.dataset.threadId === id);
   });
   if (id) {
+    state.closedThreads.delete(id);
     setRailCollapsed(false);
   }
   applyThreadOpenState();

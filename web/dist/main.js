@@ -579,13 +579,14 @@ function renderThreads() {
   }
 }
 function updateThreadToggleButton(btn, closed) {
+  const label = closed ? "Open comment" : "Close comment";
   btn.setAttribute("aria-expanded", String(!closed));
-  btn.title = closed ? "Open comment" : "Close comment";
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
   btn.innerHTML = "";
   const chevron = el("span", "thread-toggle-chevron", closed ? "\u25B8" : "\u25BE");
   chevron.setAttribute("aria-hidden", "true");
   btn.appendChild(chevron);
-  btn.appendChild(document.createTextNode(closed ? "Open" : "Close"));
 }
 function isThreadClosed(th) {
   if (state.closedThreads.has(th.id)) return true;

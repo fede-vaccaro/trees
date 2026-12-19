@@ -365,13 +365,14 @@ function renderThreads(): void {
 }
 
 function updateThreadToggleButton(btn: HTMLButtonElement, closed: boolean): void {
+  const label = closed ? "Open comment" : "Close comment";
   btn.setAttribute("aria-expanded", String(!closed));
-  btn.title = closed ? "Open comment" : "Close comment";
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
   btn.innerHTML = "";
   const chevron = el("span", "thread-toggle-chevron", closed ? "▸" : "▾");
   chevron.setAttribute("aria-hidden", "true");
   btn.appendChild(chevron);
-  btn.appendChild(document.createTextNode(closed ? "Open" : "Close"));
 }
 
 // Comments open and close automatically: unresolved threads are open, resolved

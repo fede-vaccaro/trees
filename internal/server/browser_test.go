@@ -263,7 +263,7 @@ func TestBrowserReaderCommentsAndHighlights(t *testing.T) {
 		if (cards.length !== 3) return false;
 		return cards.every((card) => {
 			const btn = card.querySelector('.thread-toggle');
-			return btn && btn.textContent.includes('Close') && btn.getAttribute('aria-expanded') === 'true' && !card.classList.contains('closed') && !card.querySelector('.thread-body').hidden;
+			return btn && btn.textContent.trim() === '▾' && btn.getAttribute('aria-label') === 'Close comment' && btn.getAttribute('aria-expanded') === 'true' && !card.classList.contains('closed') && !card.querySelector('.thread-body').hidden;
 		});
 	})()`) {
 		t.Error("unresolved comments should open automatically with an Open/Close control")
@@ -272,9 +272,9 @@ func TestBrowserReaderCommentsAndHighlights(t *testing.T) {
 		const card = document.querySelectorAll('.thread-card')[0];
 		const btn = card.querySelector('.thread-toggle');
 		btn.click();
-		const closed = card.classList.contains('closed') && card.querySelector('.thread-body').hidden && btn.textContent.includes('Open') && btn.getAttribute('aria-expanded') === 'false';
+		const closed = card.classList.contains('closed') && card.querySelector('.thread-body').hidden && btn.textContent.trim() === '▸' && btn.getAttribute('aria-label') === 'Open comment' && btn.getAttribute('aria-expanded') === 'false';
 		btn.click();
-		const opened = !card.classList.contains('closed') && !card.querySelector('.thread-body').hidden && btn.textContent.includes('Close') && btn.getAttribute('aria-expanded') === 'true';
+		const opened = !card.classList.contains('closed') && !card.querySelector('.thread-body').hidden && btn.textContent.trim() === '▾' && btn.getAttribute('aria-label') === 'Close comment' && btn.getAttribute('aria-expanded') === 'true';
 		return closed && opened;
 	})()`) {
 		t.Error("manual comment Open/Close toggle failed")
@@ -370,14 +370,14 @@ func TestBrowserReaderCommentsAndHighlights(t *testing.T) {
 	waitBrowser(t, ctx, "resolved comment closed", `(() => {
 		const card = document.querySelectorAll('.thread-card')[2];
 		const btn = card.querySelector('.thread-toggle');
-		return card.classList.contains('resolved') && card.classList.contains('closed') && card.querySelector('.thread-body').hidden && btn && btn.textContent.includes('Open');
+		return card.classList.contains('resolved') && card.classList.contains('closed') && card.querySelector('.thread-body').hidden && btn && btn.textContent.trim() === '▸';
 	})()`, 3*time.Second)
 	if !evalBool(t, ctx, `(() => { document.querySelectorAll('.thread-card')[2].querySelector('.thread-toggle').click(); return true; })()`) {
 		t.Fatal("could not toggle resolved thread open")
 	}
 	waitBrowser(t, ctx, "resolved comment opened via toggle", `(() => {
 		const card = document.querySelectorAll('.thread-card')[2];
-		return !card.classList.contains('closed') && !card.querySelector('.thread-body').hidden && card.querySelector('.thread-toggle').textContent.includes('Close');
+		return !card.classList.contains('closed') && !card.querySelector('.thread-body').hidden && card.querySelector('.thread-toggle').textContent.trim() === '▾';
 	})()`, 3*time.Second)
 	if !evalBool(t, ctx, `(() => { document.querySelectorAll('.thread-card')[2].querySelector('.thread-toggle').click(); return true; })()`) {
 		t.Fatal("could not toggle resolved thread closed")

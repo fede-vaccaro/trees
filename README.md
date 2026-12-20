@@ -50,11 +50,17 @@ repository.
   permission is allowed or rejected once.
 - The revision control can view any revision's diff and restore it as a new
   revision.
+- The Agent control in the top bar shows the session's model, reasoning effort,
+  and context usage (used / maximum). Its panel lets you switch model/effort
+  and compact the session. When compaction drops an earlier thread exchange
+  from the active model context, the next reply in that thread automatically
+  re-sends the thread's full prior conversation; subsequent replies rely on
+  that restored prompt until another compaction.
 
 ## Tests
 
 ```sh
-go test ./...                 # unit, fake OpenCode backend, browser UI test
+go test ./...                 # unit, fake OpenCode backend, agent API/UI tests
 go test -race ./...
 ```
 

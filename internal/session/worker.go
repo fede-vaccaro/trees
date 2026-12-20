@@ -29,6 +29,14 @@ func (rs *runtimeSession) workerLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if rs.isCompacting() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			continue
+		}
 		items, err := rs.mgr.store.ListUnfinishedQueueItems(rs.sessionID)
 		if err != nil {
 			if !sleepCtx(ctx, 500*time.Millisecond) {
@@ -91,6 +99,7 @@ func (rs *runtimeSession) markFailed(ctx context.Context, item *store.QueueItem,
 	}
 	_ = rs.mgr.store.SetQueueFailed(item.ID, msg)
 	rs.notifyArea("threads", "")
+	rs.notifyArea("agent", "")
 }
 
 func (rs *runtimeSession) processItem(ctx context.Context, item *store.QueueItem) processOutcome {
@@ -108,7 +117,21 @@ func (rs *runtimeSession) processItem(ctx context.Context, item *store.QueueItem
 
 func (rs *runtimeSession) ensureSession(ctx context.Context, sess *store.Session) (string, error) {
 	title := filepath.Base(sess.DocumentPath)
-	return rs.mgr.backend.EnsureSession(ctx, sess.ID, sess.OpenCodeSessionID, title)
+	ocID, err := rs.mgr.backend.EnsureSession(ctx, sess.ID, sess.OpenCodeSessionID, title)
+	if err != nil {
+		return "", err
+	}
+	if ocID != "" {
+		if settings, err := rs.mgr.store.GetAgentSettings(sess.ID); err == nil && settings.ModelID != "" {
+			sel := ModelSelection{ProviderID: settings.ProviderID, ModelID: settings.ModelID, Variant: settings.Variant}
+			if err := rs.mgr.backend.SwitchModel(ctx, sess.ID, ocID, sel); err != nil {
+				return "", err
+			}
+		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return "", err
+		}
+	}
+	return ocID, nil
 }
 
 func (rs *runtimeSession) snapshotBaseLocked(sess *store.Session) (*store.Revision, []byte, error) {
@@ -193,12 +216,13 @@ func (rs *runtimeSession) processQueued(ctx context.Context, item *store.QueueIt
 		return outcomeParked
 	}
 
-	prompt := BuildPrompt(sess.DocumentPath, resolved, item.Comment)
+	history, includeHistory := rs.promptHistory(ctx, item, th, ocID)
+	prompt := BuildPromptWithHistory(sess.DocumentPath, resolved, item.Comment, history)
 	msgID := item.OpenCodeMessageID
 	if msgID == "" {
 		msgID = store.StableOpenCodeMessageID(item.ID)
 	}
-	runItem, err := rs.mgr.store.StartQueueRun(item.ID, baseRev.ID, msgID)
+	runItem, err := rs.mgr.store.StartQueueRunWithHistory(item.ID, baseRev.ID, msgID, includeHistory)
 	if err != nil {
 		rs.opMu.Unlock()
 		if errors.Is(err, store.ErrActiveItem) {
@@ -211,6 +235,7 @@ func (rs *runtimeSession) processQueued(ctx context.Context, item *store.QueueIt
 	}
 	rs.opMu.Unlock()
 	rs.notifyArea("threads", "")
+	rs.notifyArea("agent", "")
 
 	// Send once with the stable message id.
 	if err := rs.mgr.backend.Submit(ctx, rs.sessionID, ocID, msgID, prompt); err != nil {
@@ -318,7 +343,6 @@ func (rs *runtimeSession) parkPermission(ctx context.Context, item *store.QueueI
 }
 
 func (rs *runtimeSession) followRun(ctx context.Context, item *store.QueueItem, sess *store.Session, ocID string, baseRev *store.Revision, baseContent []byte) processOutcome {
-	events := rs.mgr.backend.Events(rs.sessionID)
 	ticker := time.NewTicker(rs.mgr.runPoll)
 	defer ticker.Stop()
 	check := func() (processOutcome, bool) {
@@ -369,15 +393,9 @@ func (rs *runtimeSession) followRun(ctx context.Context, item *store.QueueItem, 
 		select {
 		case <-ctx.Done():
 			return outcomeShutdown
-		case ev, ok := <-events:
-			if !ok {
-				events = nil
-				continue
-			}
-			if eventIsWake(ev.Type) {
-				if out, done := check(); done {
-					return out
-				}
+		case <-rs.wake:
+			if out, done := check(); done {
+				return out
 			}
 		case <-ticker.C:
 			if out, done := check(); done {
@@ -449,5 +467,6 @@ func (rs *runtimeSession) finishRun(ctx context.Context, item *store.QueueItem, 
 		rs.notifyArea("document", newHash)
 	}
 	rs.notifyArea("threads", newHash)
+	rs.notifyArea("agent", "")
 	return nil
 }

@@ -82,10 +82,20 @@ type QueueItem struct {
 	OpenCodeMessageID string    `json:"opencodeMessageId,omitempty"`
 	Error             string    `json:"error,omitempty"`
 	AttentionJSON     string    `json:"attentionJson,omitempty"`
+	HistoryIncluded   bool      `json:"historyIncluded,omitempty"`
 	CreatedAt         time.Time `json:"createdAt"`
 	UpdatedAt         time.Time `json:"updatedAt"`
 	StartedAt         time.Time `json:"startedAt,omitempty"`
 	CompletedAt       time.Time `json:"completedAt,omitempty"`
+}
+
+// AgentSettings is the per-session explicit model/effort selection.
+type AgentSettings struct {
+	SessionID  string    `json:"sessionId,omitempty"`
+	ProviderID string    `json:"providerId"`
+	ModelID    string    `json:"modelId"`
+	Variant    string    `json:"variant,omitempty"`
+	UpdatedAt  time.Time `json:"updatedAt,omitempty"`
 }
 
 // Revision is one recorded content snapshot of a document.
@@ -395,6 +405,35 @@ func (s *Store) SetOpenCodeSessionID(sessionID, ocID string) error {
 	return nil
 }
 
+// GetAgentSettings returns the explicit model/effort selection for a session.
+func (s *Store) GetAgentSettings(sessionID string) (*AgentSettings, error) {
+	var a AgentSettings
+	var updated int64
+	err := s.db.QueryRow(`SELECT session_id, provider_id, model_id, variant, updated_at FROM session_agent_settings WHERE session_id=?`, sessionID).
+		Scan(&a.SessionID, &a.ProviderID, &a.ModelID, &a.Variant, &updated)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	a.UpdatedAt = fromMs(updated)
+	return &a, nil
+}
+
+// SetAgentSettings stores the explicit model/effort selection for a session.
+func (s *Store) SetAgentSettings(sessionID, providerID, modelID, variant string) error {
+	now := nowMs()
+	_, err := s.db.Exec(`INSERT INTO session_agent_settings(session_id, provider_id, model_id, variant, updated_at)
+		VALUES(?,?,?,?,?)
+		ON CONFLICT(session_id) DO UPDATE SET provider_id=excluded.provider_id, model_id=excluded.model_id, variant=excluded.variant, updated_at=excluded.updated_at`,
+		sessionID, providerID, modelID, variant, now)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
 // UpdateSessionPrimaryRoot changes a session's primary repository root.
 func (s *Store) UpdateSessionPrimaryRoot(sessionID, root string) error {
 	res, err := s.db.Exec(`UPDATE sessions SET primary_root=?, updated_at=? WHERE id=?`, root, nowMs(), sessionID)
@@ -591,12 +630,14 @@ func listMessagesQ(q queryer, threadID string) ([]Message, error) {
 func scanQueue(sc interface{ Scan(...any) error }) (*QueueItem, error) {
 	var q QueueItem
 	var created, updated, started, completed int64
-	if err := sc.Scan(&q.ID, &q.SessionID, &q.ThreadID, &q.Comment, &q.State, &q.BaseRevisionID, &q.ResultRevisionID, &q.OpenCodeMessageID, &q.Error, &q.AttentionJSON, &created, &updated, &started, &completed); err != nil {
+	var historyIncluded int
+	if err := sc.Scan(&q.ID, &q.SessionID, &q.ThreadID, &q.Comment, &q.State, &q.BaseRevisionID, &q.ResultRevisionID, &q.OpenCodeMessageID, &q.Error, &q.AttentionJSON, &created, &updated, &started, &completed, &historyIncluded); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
+	q.HistoryIncluded = historyIncluded != 0
 	q.CreatedAt = fromMs(created)
 	q.UpdatedAt = fromMs(updated)
 	q.StartedAt = fromMs(started)
@@ -604,7 +645,7 @@ func scanQueue(sc interface{ Scan(...any) error }) (*QueueItem, error) {
 	return &q, nil
 }
 
-const queueCols = `id, session_id, thread_id, comment, state, base_revision_id, result_revision_id, opencode_message_id, error, attention_json, created_at, updated_at, started_at, completed_at`
+const queueCols = `id, session_id, thread_id, comment, state, base_revision_id, result_revision_id, opencode_message_id, error, attention_json, created_at, updated_at, started_at, completed_at, history_included`
 
 func getQueueQ(q queryer, id string) (*QueueItem, error) {
 	return scanQueue(q.QueryRow(`SELECT `+queueCols+` FROM queue_items WHERE id=?`, id))
@@ -814,12 +855,22 @@ func validState(st string) bool {
 // StartQueueRun transitions to resolving then running, recording base revision
 // and stable OpenCode message id atomically.
 func (s *Store) StartQueueRun(itemID, baseRevisionID, ocMessageID string) (*QueueItem, error) {
+	return s.StartQueueRunWithHistory(itemID, baseRevisionID, ocMessageID, false)
+}
+
+// StartQueueRunWithHistory is StartQueueRun plus whether the prompt includes
+// restored thread history after a context compaction.
+func (s *Store) StartQueueRunWithHistory(itemID, baseRevisionID, ocMessageID string, historyIncluded bool) (*QueueItem, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 	now := nowMs()
+	history := 0
+	if historyIncluded {
+		history = 1
+	}
 	// First resolving.
 	res, err := tx.Exec(`UPDATE queue_items SET state='resolving', updated_at=? WHERE id=? AND state IN ('queued','needs_attention','failed')`, now, itemID)
 	if err != nil {
@@ -834,8 +885,8 @@ func (s *Store) StartQueueRun(itemID, baseRevisionID, ocMessageID string) (*Queu
 			return nil, ErrInvalidState
 		}
 	}
-	res, err = tx.Exec(`UPDATE queue_items SET state='running', base_revision_id=?, opencode_message_id=?, error='', attention_json='', started_at=?, updated_at=? WHERE id=?`,
-		baseRevisionID, ocMessageID, now, now, itemID)
+	res, err = tx.Exec(`UPDATE queue_items SET state='running', base_revision_id=?, opencode_message_id=?, history_included=?, error='', attention_json='', started_at=?, updated_at=? WHERE id=?`,
+		baseRevisionID, ocMessageID, history, now, now, itemID)
 	if err != nil {
 		return nil, mapQueueErr(err)
 	}
@@ -899,7 +950,7 @@ func (s *Store) RetryQueueItem(itemID string) error {
 		return ErrInvalidState
 	}
 	now := nowMs()
-	if _, err := tx.Exec(`UPDATE queue_items SET state='queued', error='', attention_json='', base_revision_id='', result_revision_id='', updated_at=?, started_at=0, completed_at=0 WHERE id=?`, now, itemID); err != nil {
+	if _, err := tx.Exec(`UPDATE queue_items SET state='queued', error='', attention_json='', base_revision_id='', result_revision_id='', history_included=0, updated_at=?, started_at=0, completed_at=0 WHERE id=?`, now, itemID); err != nil {
 		return mapQueueErr(err)
 	}
 	return tx.Commit()

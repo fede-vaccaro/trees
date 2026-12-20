@@ -57,11 +57,60 @@ var (
 	ErrConflict = errors.New("opencode: conflict")
 )
 
+// ModelRef identifies a model and optional reasoning-effort variant.
+type ModelRef struct {
+	ID         string `json:"id"`
+	ProviderID string `json:"providerID"`
+	Variant    string `json:"variant,omitempty"`
+}
+
+// ModelLimit contains the advertised context and output limits.
+type ModelLimit struct {
+	Context int64 `json:"context"`
+	Input   int64 `json:"input"`
+	Output  int64 `json:"output"`
+}
+
+// ModelVariant is one reasoning-effort variant exposed by a model.
+type ModelVariant struct {
+	ID string `json:"id"`
+}
+
+// ModelInfo is one available chat model.
+type ModelInfo struct {
+	ID         string         `json:"id"`
+	ModelID    string         `json:"modelID"`
+	ProviderID string         `json:"providerID"`
+	Name       string         `json:"name"`
+	Limit      ModelLimit     `json:"limit"`
+	Variants   []ModelVariant `json:"variants"`
+	Status     string         `json:"status"`
+	Enabled    bool           `json:"enabled"`
+}
+
+// ContextUsage is OpenCode's context occupancy report for a session.
+type ContextUsage struct {
+	SessionID       string `json:"sessionID"`
+	EstimatedTotal  int64  `json:"estimatedTotal"`
+	Compacted       bool   `json:"compacted"`
+	CompactionCount int    `json:"compactionCount"`
+	Window          struct {
+		Measured          int64     `json:"measured"`
+		Limit             int64     `json:"limit"`
+		CompactionTrigger int64     `json:"compactionTrigger"`
+		Reserve           int64     `json:"reserve"`
+		LastOutput        int64     `json:"lastOutput"`
+		LastReasoning     int64     `json:"lastReasoning"`
+		Model             *ModelRef `json:"model"`
+	} `json:"window"`
+}
+
 // SessionInfo is the subset of an OpenCode session response we use.
 type SessionInfo struct {
-	ID       string `json:"id"`
-	Agent    string `json:"agent"`
-	Title    string `json:"title"`
+	ID       string    `json:"id"`
+	Agent    string    `json:"agent"`
+	Title    string    `json:"title"`
+	Model    *ModelRef `json:"model"`
 	Location struct {
 		Directory string `json:"directory"`
 	} `json:"location"`
@@ -359,6 +408,81 @@ func (c *Client) GetSession(ctx context.Context, id string) (*SessionInfo, error
 		return nil, err
 	}
 	return &resp.Data, nil
+}
+
+func locationQuery(directory string) string {
+	if directory == "" {
+		return ""
+	}
+	q := url.Values{}
+	q.Set("location[directory]", directory)
+	return "?" + q.Encode()
+}
+
+// Models lists available chat models for the directory.
+func (c *Client) Models(ctx context.Context, directory string) ([]ModelInfo, error) {
+	var resp struct {
+		Data []ModelInfo `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/model"+locationQuery(directory), nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Data, nil
+}
+
+// DefaultModel returns the model used when a session has no explicit model.
+func (c *Client) DefaultModel(ctx context.Context, directory string) (*ModelInfo, error) {
+	var resp struct {
+		Data *ModelInfo `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/model/default"+locationQuery(directory), nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Data, nil
+}
+
+// SwitchModel changes the model/variant used by the session from its next
+// model call on.
+func (c *Client) SwitchModel(ctx context.Context, sessionID string, ref ModelRef) error {
+	body := map[string]any{"model": ref}
+	return c.do(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/model", body, nil)
+}
+
+// Compact queues a compaction summary for the session. OpenCode requires an
+// object body; an empty object uses the default steer delivery.
+func (c *Client) Compact(ctx context.Context, sessionID string) error {
+	return c.do(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/compact", map[string]any{}, nil)
+}
+
+// ContextUsage fetches the active context occupancy for a session.
+func (c *Client) ContextUsage(ctx context.Context, sessionID string) (*ContextUsage, error) {
+	var resp struct {
+		Data ContextUsage `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/experimental/session/"+url.PathEscape(sessionID)+"/context/usage", nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp.Data, nil
+}
+
+// ActiveContextIDs returns the ids of messages still present in the active
+// context after the most recent compaction.
+func (c *Client) ActiveContextIDs(ctx context.Context, sessionID string) (map[string]bool, error) {
+	var resp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID)+"/context", nil, &resp); err != nil {
+		return nil, err
+	}
+	ids := make(map[string]bool, len(resp.Data))
+	for _, m := range resp.Data {
+		if m.ID != "" {
+			ids[m.ID] = true
+		}
+	}
+	return ids, nil
 }
 
 // Prompt submits text with the caller-supplied idempotent message id.

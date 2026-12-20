@@ -47,7 +47,37 @@ type Event struct {
 	SessionID string
 }
 
-// AgentBackend abstracts OpenCode (or a test fake) from the queue worker.
+// ModelOption is one selectable agent model and its reasoning-effort variants.
+type ModelOption struct {
+	ProviderID   string   `json:"providerId"`
+	ModelID      string   `json:"modelId"`
+	Name         string   `json:"name"`
+	ContextLimit int64    `json:"contextLimit"`
+	OutputLimit  int64    `json:"outputLimit,omitempty"`
+	Variants     []string `json:"variants"`
+}
+
+// ModelSelection is the model and optional effort variant chosen for a session.
+type ModelSelection struct {
+	ProviderID string `json:"providerId"`
+	ModelID    string `json:"modelId"`
+	Variant    string `json:"variant,omitempty"`
+}
+
+// AgentContextUsage is the session's context occupancy and compaction state.
+type AgentContextUsage struct {
+	Available         bool  `json:"available"`
+	Used              int64 `json:"used"`
+	Max               int64 `json:"max"`
+	CompactionTrigger int64 `json:"compactionTrigger,omitempty"`
+	Reserved          int64 `json:"reserved,omitempty"`
+	Measured          int64 `json:"measured,omitempty"`
+	Compacted         bool  `json:"compacted"`
+	CompactionCount   int   `json:"compactionCount"`
+}
+
+// AgentBackend abstracts OpenCode (or a test fake) from the queue worker and
+// the agent context controls.
 type AgentBackend interface {
 	EnsureSession(ctx context.Context, reviewSessionID, existingOCSessionID, title string) (string, error)
 	Submit(ctx context.Context, reviewSessionID, ocSessionID, messageID, prompt string) error
@@ -55,6 +85,12 @@ type AgentBackend interface {
 	Permissions(ctx context.Context, reviewSessionID, ocSessionID string) ([]PermissionRequest, error)
 	ReplyPermission(ctx context.Context, reviewSessionID, ocSessionID, requestID string, allow bool) error
 	Interrupt(ctx context.Context, reviewSessionID, ocSessionID string) error
+	Models(ctx context.Context, reviewSessionID string) ([]ModelOption, error)
+	DefaultModel(ctx context.Context, reviewSessionID string) (*ModelOption, error)
+	SwitchModel(ctx context.Context, reviewSessionID, ocSessionID string, sel ModelSelection) error
+	Compact(ctx context.Context, reviewSessionID, ocSessionID string) error
+	ContextUsage(ctx context.Context, reviewSessionID, ocSessionID string) (*AgentContextUsage, error)
+	ActiveContextIDs(ctx context.Context, reviewSessionID, ocSessionID string) (map[string]bool, error)
 	Events(reviewSessionID string) <-chan Event
 	Close(ctx context.Context) error
 }
@@ -66,8 +102,22 @@ type Attention struct {
 	Permissions []PermissionRequest `json:"permissions,omitempty"`
 }
 
+// PromptHistoryMessage is one earlier message restored into a compacted
+// thread's prompt.
+type PromptHistoryMessage struct {
+	Author string
+	Body   string
+}
+
 // BuildPrompt builds the message sent to the agent for one queue item.
 func BuildPrompt(documentPath string, a anchor.Anchor, comment string) string {
+	return BuildPromptWithHistory(documentPath, a, comment, nil)
+}
+
+// BuildPromptWithHistory builds a prompt and, when a thread's earlier
+// conversation was removed from the model context by compaction, prepends the
+// full prior exchange in chronological order.
+func BuildPromptWithHistory(documentPath string, a anchor.Anchor, comment string, history []PromptHistoryMessage) string {
 	pre := collapseContext(a.Prefix)
 	suf := collapseContext(a.Suffix)
 	parts := []string{"[...]"}
@@ -80,9 +130,26 @@ func BuildPrompt(documentPath string, a anchor.Anchor, comment string) string {
 	}
 	parts = append(parts, "[...]")
 	contextLine := strings.Join(parts, " ")
+	if len(history) == 0 {
+		return fmt.Sprintf(
+			"Document: %s\nHighlighted: %s\nContext: %s\nComment: %s\n\nReply in this session. Edit the document only if the comment calls for a change.",
+			documentPath, a.Quote, contextLine, comment,
+		)
+	}
+	var transcript strings.Builder
+	for i, msg := range history {
+		if i > 0 {
+			transcript.WriteString("\n\n")
+		}
+		role := "User"
+		if msg.Author == "agent" {
+			role = "Agent"
+		}
+		fmt.Fprintf(&transcript, "[%s]\n%s", role, strings.TrimSpace(msg.Body))
+	}
 	return fmt.Sprintf(
-		"Document: %s\nHighlighted: %s\nContext: %s\nComment: %s\n\nReply in this session. Edit the document only if the comment calls for a change.",
-		documentPath, a.Quote, contextLine, comment,
+		"Document: %s\nHighlighted: %s\nContext: %s\n\nEarlier conversation in this thread (the model context was compacted; here is the full previous exchange):\n\n%s\n\nNew comment: %s\n\nReply in this session. Edit the document only if the comment calls for a change.",
+		documentPath, a.Quote, contextLine, transcript.String(), comment,
 	)
 }
 

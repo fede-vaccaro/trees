@@ -116,6 +116,46 @@ export interface RevisionDetail {
   diff: DiffLine[];
 }
 
+export interface ModelOption {
+  providerId: string;
+  modelId: string;
+  name: string;
+  contextLimit: number;
+  outputLimit?: number;
+  variants: string[];
+}
+
+export interface ModelSelection {
+  providerId: string;
+  modelId: string;
+  variant?: string;
+}
+
+export interface AgentContextUsage {
+  available: boolean;
+  used: number;
+  max: number;
+  compactionTrigger?: number;
+  reserved?: number;
+  measured?: number;
+  compacted: boolean;
+  compactionCount: number;
+}
+
+export interface AgentView {
+  available: boolean;
+  busy: boolean;
+  pending: number;
+  compacting: boolean;
+  canCompact: boolean;
+  compactReason?: string;
+  compactionError?: string;
+  models: ModelOption[];
+  current?: ModelSelection;
+  context?: AgentContextUsage;
+  error?: string;
+}
+
 async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
   const res = await fetch(url, {
     method,
@@ -196,5 +236,17 @@ export class Api {
 
   async restoreRevision(revId: string): Promise<{ revision: Revision }> {
     return request("POST", `/api/sessions/${encodeURIComponent(this.sessionId)}/revisions/${encodeURIComponent(revId)}/restore`);
+  }
+
+  async getAgent(): Promise<AgentView> {
+    return request("GET", `/api/sessions/${encodeURIComponent(this.sessionId)}/agent`);
+  }
+
+  async setAgentModel(selection: ModelSelection): Promise<AgentView> {
+    return request("PUT", `/api/sessions/${encodeURIComponent(this.sessionId)}/agent/model`, selection);
+  }
+
+  async compactSession(): Promise<AgentView> {
+    return request("POST", `/api/sessions/${encodeURIComponent(this.sessionId)}/agent/compact`, {});
   }
 }

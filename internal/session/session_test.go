@@ -3,6 +3,7 @@ package session
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -802,5 +803,293 @@ func TestThreadMessagesRenderedAsMarkdown(t *testing.T) {
 	}
 	if strings.Contains(agent.HTML, "**Fixed**") {
 		t.Errorf("agent message kept raw markdown: %q", agent.HTML)
+	}
+}
+
+func TestAgentModelSelectionAndPersistence(t *testing.T) {
+	content := "# Doc\n\nTarget passage for selection.\n"
+	env := newEnv(t, content)
+
+	view, err := env.mgr.AgentState(env.ctx, env.sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.Available || len(view.Models) != 2 || view.Current == nil || view.Current.ModelID != "model-a" || view.Current.Variant != "" {
+		t.Fatalf("initial agent view = %+v", view)
+	}
+	if view.CanCompact {
+		t.Errorf("empty session should not be compactable yet: %+v", view)
+	}
+	if view.Context == nil || view.Context.Available || view.Context.Max != 128000 {
+		t.Errorf("fallback context = %+v", view.Context)
+	}
+
+	if _, err := env.mgr.SelectModel(env.ctx, env.sess.ID, ModelSelection{ProviderID: "fake", ModelID: "missing"}); !errors.Is(err, ErrInvalidModel) {
+		t.Errorf("unknown model error = %v", err)
+	}
+	if _, err := env.mgr.SelectModel(env.ctx, env.sess.ID, ModelSelection{ProviderID: "fake", ModelID: "model-a", Variant: "extreme"}); !errors.Is(err, ErrInvalidModel) {
+		t.Errorf("invalid variant error = %v", err)
+	}
+
+	view, err = env.mgr.SelectModel(env.ctx, env.sess.ID, ModelSelection{ProviderID: "fake", ModelID: "model-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Current == nil || view.Current.ModelID != "model-b" || view.Context == nil || view.Context.Max != 256000 {
+		t.Errorf("view after model switch = %+v", view)
+	}
+	view, err = env.mgr.SelectModel(env.ctx, env.sess.ID, ModelSelection{ProviderID: "fake", ModelID: "model-a", Variant: "high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Current == nil || view.Current.Variant != "high" {
+		t.Errorf("view after effort switch = %+v", view)
+	}
+	settings, err := env.st.GetAgentSettings(env.sess.ID)
+	if err != nil || settings.ProviderID != "fake" || settings.ModelID != "model-a" || settings.Variant != "high" {
+		t.Fatalf("stored settings = %+v %v", settings, err)
+	}
+
+	// Restarting the app and running a comment reapplies the stored model/effort.
+	th, err := env.mgr.CreateComment(env.ctx, env.sess.ID, env.selection(t, content, "Target passage"), "Before restart")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "submit before restart", func() bool { return env.fb.submitCount() == 1 })
+	ocID := env.fb.submittedCopy()[0].OCSessionID
+	env.fb.complete(ocID, env.fb.submittedCopy()[0].MessageID, "Answer before restart", nil)
+	waitFor(t, 2*time.Second, "done before restart", func() bool { return env.queueState(th.QueueItems[0].ID).State == "done" })
+	sessID := env.sess.ID
+	env.Close()
+	fb2 := newFakeBackend()
+	env2 := startEnvAt(t, env.dataDir, env.repoDir, env.docPath, fb2)
+	reopened, err := env2.mgr.OpenSession(env2.ctx, env.docPath, env.repoDir, nil)
+	if err != nil || reopened.ID != sessID {
+		t.Fatalf("reopen = %+v %v", reopened, err)
+	}
+	if _, err := env2.mgr.Reply(env2.ctx, env2.thread(t, firstThreadID(t, env2)).ID, "After restart", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "submit after restart", func() bool { return fb2.submitCount() == 1 })
+	sel, ok := fb2.currentSelection(fb2.submittedCopy()[0].OCSessionID)
+	if !ok || sel.ProviderID != "fake" || sel.ModelID != "model-a" || sel.Variant != "high" {
+		t.Errorf("reapplied selection after restart = %+v (ok=%v), calls=%+v", sel, ok, fb2.switchCallCopy())
+	}
+}
+
+func firstThreadID(t *testing.T, env *testEnv) string {
+	t.Helper()
+	threads, err := env.st.ListThreads(env.sess.ID)
+	if err != nil || len(threads) == 0 {
+		t.Fatalf("threads = %+v %v", threads, err)
+	}
+	return threads[0].ID
+}
+
+func TestCompactSessionSerializesWithWorker(t *testing.T) {
+	content := "# Doc\n\nTarget passage for compaction.\n"
+	env := newEnv(t, content)
+	th, err := env.mgr.CreateComment(env.ctx, env.sess.ID, env.selection(t, content, "Target passage"), "First question")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "first submit", func() bool { return env.fb.submitCount() == 1 })
+	ocID := env.fb.submittedCopy()[0].OCSessionID
+	env.fb.complete(ocID, env.fb.submittedCopy()[0].MessageID, "First answer", nil)
+	waitFor(t, 2*time.Second, "first done", func() bool { return env.queueState(th.QueueItems[0].ID).State == "done" })
+
+	view, err := env.mgr.AgentState(env.ctx, env.sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.CanCompact || view.Context == nil || !view.Context.Available || view.Context.Max != 128000 {
+		t.Fatalf("agent view before compact = %+v", view)
+	}
+
+	env.fb.compactDelay = 150 * time.Millisecond
+	view, err = env.mgr.CompactSession(env.ctx, env.sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.Compacting || view.CanCompact || env.fb.compactCallCount() != 1 {
+		t.Fatalf("view during compact = %+v calls=%d", view, env.fb.compactCallCount())
+	}
+	// A reply queued during compaction waits for compaction to finish.
+	if _, err := env.mgr.Reply(env.ctx, th.ID, "During compaction", nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := env.fb.submitCount(); got != 1 {
+		t.Fatalf("comment submitted during compaction: %d", got)
+	}
+	waitFor(t, 2*time.Second, "submit after compaction", func() bool { return env.fb.submitCount() == 2 })
+	waitFor(t, 2*time.Second, "compaction cleared", func() bool {
+		v, err := env.mgr.AgentState(env.ctx, env.sess.ID)
+		return err == nil && !v.Compacting
+	})
+	env.fb.complete(ocID, env.fb.submittedCopy()[1].MessageID, "After compact answer", nil)
+	waitFor(t, 2*time.Second, "second done", func() bool {
+		tv := env.thread(t, th.ID)
+		return len(tv.QueueItems) == 2 && tv.QueueItems[1].State == "done"
+	})
+
+	// Compaction is rejected while the agent is busy.
+	gate := make(chan struct{})
+	env.fb.OnSubmit = func(ctx context.Context, p submittedPrompt) error {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return nil
+	}
+	if _, err := env.mgr.CreateComment(env.ctx, env.sess.ID, env.selection(t, content, "compaction"), "Busy question"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "busy item queued/running", func() bool {
+		items, _ := env.st.ListUnfinishedQueueItems(env.sess.ID)
+		return len(items) == 1 && items[0].State == "running"
+	})
+	if _, err := env.mgr.CompactSession(env.ctx, env.sess.ID); !errors.Is(err, ErrBusy) {
+		t.Errorf("compact while busy error = %v, want ErrBusy", err)
+	}
+	close(gate)
+	waitFor(t, 2*time.Second, "busy submit", func() bool { return env.fb.submitCount() == 3 })
+	items, _ := env.st.ListUnfinishedQueueItems(env.sess.ID)
+	env.fb.complete(ocID, items[0].OpenCodeMessageID, "Busy answer", nil)
+	waitFor(t, 2*time.Second, "third done", func() bool {
+		it, _ := env.st.GetQueueItem(items[0].ID)
+		return it != nil && it.State == "done"
+	})
+
+	// A failed compaction request clears the compacting state with an error.
+	env.fb.compactErr = errors.New("compact boom")
+	if _, err := env.mgr.CompactSession(env.ctx, env.sess.ID); err == nil {
+		t.Fatal("expected compact error")
+	}
+	view, err = env.mgr.AgentState(env.ctx, env.sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Compacting || view.CompactionError != "compact boom" {
+		t.Errorf("view after compact error = %+v", view)
+	}
+}
+
+func TestThreadHistoryRestoredAfterCompaction(t *testing.T) {
+	content := "# Doc\n\nHighlighted passage for the exchange.\n"
+	env := newEnv(t, content)
+	th, err := env.mgr.CreateComment(env.ctx, env.sess.ID, env.selection(t, content, "Highlighted passage"), "First question")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "submit 1", func() bool { return env.fb.submitCount() == 1 })
+	ocID := env.fb.submittedCopy()[0].OCSessionID
+	env.fb.complete(ocID, env.fb.submittedCopy()[0].MessageID, "First answer", nil)
+	waitFor(t, 2*time.Second, "done 1", func() bool {
+		return len(env.thread(t, th.ID).QueueItems) == 1 && env.thread(t, th.ID).QueueItems[0].State == "done"
+	})
+
+	if _, err := env.mgr.Reply(env.ctx, th.ID, "Second question", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "submit 2", func() bool { return env.fb.submitCount() == 2 })
+	subs := env.fb.submittedCopy()
+	if strings.Contains(subs[1].Prompt, "Earlier conversation in this thread") {
+		t.Fatalf("follow-up before compaction unexpectedly restored history:\n%s", subs[1].Prompt)
+	}
+	env.fb.complete(ocID, subs[1].MessageID, "Second answer", nil)
+	waitFor(t, 2*time.Second, "done 2", func() bool {
+		items, _ := env.st.ListQueueItems(env.sess.ID)
+		return len(items) == 2 && items[1].State == "done"
+	})
+
+	// Simulate compaction dropping the old exchanges from OpenCode's context.
+	env.fb.clearActiveContext(ocID)
+	if _, err := env.mgr.Reply(env.ctx, th.ID, "Third question", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "submit 3", func() bool { return env.fb.submitCount() == 3 })
+	subs = env.fb.submittedCopy()
+	p3 := subs[2].Prompt
+	if !strings.Contains(p3, "Earlier conversation in this thread") ||
+		!strings.Contains(p3, "First question") || !strings.Contains(p3, "First answer") ||
+		!strings.Contains(p3, "Second question") || !strings.Contains(p3, "Second answer") ||
+		!strings.Contains(p3, "New comment: Third question") {
+		t.Fatalf("restored prompt missing history:\n%s", p3)
+	}
+	idxFirst, idxSecond, idxNew := strings.Index(p3, "First question"), strings.Index(p3, "Second question"), strings.Index(p3, "New comment: Third question")
+	if !(idxFirst >= 0 && idxFirst < idxSecond && idxSecond < idxNew) {
+		t.Errorf("history order wrong: first=%d second=%d new=%d\n%s", idxFirst, idxSecond, idxNew, p3)
+	}
+	items, _ := env.st.ListQueueItems(env.sess.ID)
+	if len(items) != 3 || !items[2].HistoryIncluded {
+		t.Fatalf("item 3 history flag = %+v", items)
+	}
+	env.fb.complete(ocID, subs[2].MessageID, "Third answer", nil)
+	waitFor(t, 2*time.Second, "done 3", func() bool {
+		it, _ := env.st.GetQueueItem(items[2].ID)
+		return it != nil && it.State == "done"
+	})
+
+	// While the restoring prompt is still in context, do not resend history.
+	if _, err := env.mgr.Reply(env.ctx, th.ID, "Fourth question", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "submit 4", func() bool { return env.fb.submitCount() == 4 })
+	subs = env.fb.submittedCopy()
+	if strings.Contains(subs[3].Prompt, "Earlier conversation in this thread") {
+		t.Fatalf("history resent while restoring prompt is active:\n%s", subs[3].Prompt)
+	}
+	items, _ = env.st.ListQueueItems(env.sess.ID)
+	if items[3].HistoryIncluded {
+		t.Errorf("item 4 should not be marked history-included")
+	}
+	env.fb.complete(ocID, subs[3].MessageID, "Fourth answer", nil)
+	waitFor(t, 2*time.Second, "done 4", func() bool {
+		it, _ := env.st.GetQueueItem(items[3].ID)
+		return it != nil && it.State == "done"
+	})
+
+	// A second compaction restores the entire thread again.
+	env.fb.clearActiveContext(ocID)
+	if _, err := env.mgr.Reply(env.ctx, th.ID, "Fifth question", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "submit 5", func() bool { return env.fb.submitCount() == 5 })
+	subs = env.fb.submittedCopy()
+	p5 := subs[4].Prompt
+	if !strings.Contains(p5, "Earlier conversation in this thread") ||
+		!strings.Contains(p5, "First question") || !strings.Contains(p5, "Third answer") ||
+		!strings.Contains(p5, "Fourth question") || !strings.Contains(p5, "Fourth answer") {
+		t.Fatalf("second restored prompt missing history:\n%s", p5)
+	}
+	items, _ = env.st.ListQueueItems(env.sess.ID)
+	if !items[4].HistoryIncluded {
+		t.Errorf("item 5 should be marked history-included")
+	}
+}
+
+func TestBuildPromptWithHistory(t *testing.T) {
+	a := anchor.Anchor{Quote: "quoted", Prefix: "before ", Suffix: " after"}
+	history := []PromptHistoryMessage{
+		{Author: "user", Body: "Old question"},
+		{Author: "agent", Body: "Old answer"},
+	}
+	got := BuildPromptWithHistory("/doc.md", a, "New question", history)
+	for _, want := range []string{
+		"Document: /doc.md",
+		"Highlighted: quoted",
+		"Earlier conversation in this thread (the model context was compacted; here is the full previous exchange):",
+		"[User]\nOld question",
+		"[Agent]\nOld answer",
+		"New comment: New question",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("prompt missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Index(got, "Old question") > strings.Index(got, "Old answer") || strings.Index(got, "Old answer") > strings.Index(got, "New comment") {
+		t.Errorf("history out of order:\n%s", got)
 	}
 }

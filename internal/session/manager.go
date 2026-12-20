@@ -24,6 +24,8 @@ var (
 	ErrEmptyComment     = errors.New("comment is empty")
 	ErrNeedsPermission  = errors.New("item is waiting for a permission decision")
 	ErrInvalidSelection = errors.New("invalid selection")
+	ErrAgentUnavailable = errors.New("agent backend is unavailable")
+	ErrInvalidModel     = errors.New("invalid model selection")
 )
 
 // Notice is emitted when session state changes (for the UI event stream).
@@ -184,6 +186,11 @@ type runtimeSession struct {
 	opMu      sync.Mutex
 	wake      chan struct{}
 
+	compactMu     sync.Mutex
+	compacting    bool
+	compactSignal chan struct{}
+	compactErr    string
+
 	docMu    sync.Mutex
 	docCache map[string]*doc.Result
 	docOrder []string
@@ -196,10 +203,11 @@ func (m *Manager) ensureRuntime(sessionID string) (*runtimeSession, error) {
 		return rs, nil
 	}
 	rs := &runtimeSession{
-		mgr:       m,
-		sessionID: sessionID,
-		wake:      make(chan struct{}, 1),
-		docCache:  map[string]*doc.Result{},
+		mgr:           m,
+		sessionID:     sessionID,
+		wake:          make(chan struct{}, 1),
+		compactSignal: make(chan struct{}, 1),
+		docCache:      map[string]*doc.Result{},
 	}
 	m.sessions[sessionID] = rs
 	m.mu.Unlock()
@@ -215,6 +223,11 @@ func (m *Manager) ensureRuntime(sessionID string) (*runtimeSession, error) {
 		go func() {
 			defer m.wg.Done()
 			rs.workerLoop(m.ctx)
+		}()
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			rs.eventLoop(m.ctx)
 		}()
 	}
 	return rs, nil

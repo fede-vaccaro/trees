@@ -183,3 +183,57 @@ func TestSessionReposAndTransactions(t *testing.T) {
 		t.Errorf("user message not edited: %+v", msgs[0])
 	}
 }
+
+func TestAgentSettingsAndHistoryFlag(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	sess, err := s.GetOrCreateSession("/repo/doc.md", "/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetAgentSettings(sess.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing settings err = %v", err)
+	}
+	if err := s.SetAgentSettings(sess.ID, "cubbit", "vllm/mimir", "high"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetAgentSettings(sess.ID)
+	if err != nil || got.ProviderID != "cubbit" || got.ModelID != "vllm/mimir" || got.Variant != "high" {
+		t.Fatalf("settings = %+v %v", got, err)
+	}
+	if err := s.SetAgentSettings(sess.ID, "fake", "model-b", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetAgentSettings(sess.ID)
+	if got.ProviderID != "fake" || got.ModelID != "model-b" || got.Variant != "" {
+		t.Fatalf("updated settings = %+v", got)
+	}
+
+	hash, _ := s.PutSnapshot([]byte("doc"))
+	rev, err := s.RecordRevision(sess.ID, "", hash, "external", "", "", "initial", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	th, _, item, err := s.CreateComment(sess.ID, `{"quote":"x"}`, "fix x", rev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running, err := s.StartQueueRunWithHistory(item.ID, rev.ID, item.OpenCodeMessageID, true)
+	if err != nil || !running.HistoryIncluded {
+		t.Fatalf("running with history = %+v %v", running, err)
+	}
+	if err := s.SetQueueFailed(item.ID, "boom"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RetryQueueItem(item.ID); err != nil {
+		t.Fatal(err)
+	}
+	retried, _ := s.GetQueueItem(item.ID)
+	if retried.HistoryIncluded {
+		t.Errorf("retry should clear history_included: %+v", retried)
+	}
+	_ = th
+}

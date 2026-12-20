@@ -291,6 +291,117 @@ func (b *ManagedBackend) Interrupt(ctx context.Context, reviewSessionID, ocSessi
 	return client.Interrupt(ctx, ocSessionID)
 }
 
+func toModelOption(m opencode.ModelInfo) ModelOption {
+	id := m.ID
+	if id == "" {
+		id = m.ModelID
+	}
+	name := m.Name
+	if name == "" {
+		name = id
+	}
+	opt := ModelOption{
+		ProviderID:   m.ProviderID,
+		ModelID:      id,
+		Name:         name,
+		ContextLimit: m.Limit.Context,
+		OutputLimit:  m.Limit.Output,
+		Variants:     make([]string, 0, len(m.Variants)),
+	}
+	for _, v := range m.Variants {
+		if v.ID != "" {
+			opt.Variants = append(opt.Variants, v.ID)
+		}
+	}
+	return opt
+}
+
+func (b *ManagedBackend) Models(ctx context.Context, reviewSessionID string) ([]ModelOption, error) {
+	client, err := b.clientFor(ctx, reviewSessionID)
+	if err != nil {
+		return nil, err
+	}
+	sess, err := b.store.GetSession(reviewSessionID)
+	if err != nil {
+		return nil, err
+	}
+	list, err := client.Models(ctx, sess.PrimaryRoot)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ModelOption, 0, len(list))
+	for _, m := range list {
+		out = append(out, toModelOption(m))
+	}
+	return out, nil
+}
+
+func (b *ManagedBackend) DefaultModel(ctx context.Context, reviewSessionID string) (*ModelOption, error) {
+	client, err := b.clientFor(ctx, reviewSessionID)
+	if err != nil {
+		return nil, err
+	}
+	sess, err := b.store.GetSession(reviewSessionID)
+	if err != nil {
+		return nil, err
+	}
+	m, err := client.DefaultModel(ctx, sess.PrimaryRoot)
+	if err != nil || m == nil {
+		return nil, err
+	}
+	opt := toModelOption(*m)
+	return &opt, nil
+}
+
+func (b *ManagedBackend) SwitchModel(ctx context.Context, reviewSessionID, ocSessionID string, sel ModelSelection) error {
+	client, err := b.clientFor(ctx, reviewSessionID)
+	if err != nil {
+		return err
+	}
+	return client.SwitchModel(ctx, ocSessionID, opencode.ModelRef{
+		ID:         sel.ModelID,
+		ProviderID: sel.ProviderID,
+		Variant:    sel.Variant,
+	})
+}
+
+func (b *ManagedBackend) Compact(ctx context.Context, reviewSessionID, ocSessionID string) error {
+	client, err := b.clientFor(ctx, reviewSessionID)
+	if err != nil {
+		return err
+	}
+	return client.Compact(ctx, ocSessionID)
+}
+
+func (b *ManagedBackend) ContextUsage(ctx context.Context, reviewSessionID, ocSessionID string) (*AgentContextUsage, error) {
+	client, err := b.clientFor(ctx, reviewSessionID)
+	if err != nil {
+		return nil, err
+	}
+	u, err := client.ContextUsage(ctx, ocSessionID)
+	if err != nil {
+		return nil, err
+	}
+	return &AgentContextUsage{
+		Available:         true,
+		Used:              u.EstimatedTotal,
+		Max:               u.Window.Limit,
+		CompactionTrigger: u.Window.CompactionTrigger,
+		Reserved:          u.Window.Reserve,
+		Measured:          u.Window.Measured,
+		Compacted:         u.Compacted,
+		CompactionCount:   u.CompactionCount,
+	}, nil
+}
+
+func (b *ManagedBackend) ActiveContextIDs(ctx context.Context, reviewSessionID, ocSessionID string) (map[string]bool, error) {
+	client, err := b.clientFor(ctx, reviewSessionID)
+	if err != nil {
+		return nil, err
+	}
+	return client.ActiveContextIDs(ctx, ocSessionID)
+}
+
 func (b *ManagedBackend) Events(reviewSessionID string) <-chan Event {
 	return b.managedSession(reviewSessionID).events
 }

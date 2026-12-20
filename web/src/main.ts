@@ -1,8 +1,12 @@
 import {
   Api,
+  type AgentContextUsage,
+  type AgentView,
   type Attention,
   type DocumentView,
   type Message,
+  type ModelOption,
+  type ModelSelection,
   type QueueItem,
   type Revision,
   type RevisionDetail,
@@ -39,6 +43,9 @@ interface State {
   leafSpans: Map<string, HTMLElement>;
   refreshTimer: number | null;
   toastTimer: number | null;
+  agent: AgentView | null;
+  pendingAgentRefresh: boolean;
+  agentFollowupTimer: number | null;
 }
 
 const COLORS = ["#0065ff", "#8739b1", "#23a675", "#ff6b57", "#08b1ff", "#d97706", "#db2777", "#4f46e5"];
@@ -54,6 +61,8 @@ let highlightStyle: HTMLStyleElement;
 let toastEl: HTMLElement;
 let tooltip: HTMLElement;
 let rail: HTMLElement;
+let agentPanel: HTMLElement;
+let agentControlBusy = false;
 
 function $(id: string): HTMLElement {
   const el = document.getElementById(id);
@@ -125,6 +134,7 @@ async function boot(): Promise<void> {
   toastEl = $("toast");
   tooltip = $("highlight-tooltip");
   rail = $("rail");
+  agentPanel = $("agent-panel");
 
   const resp = await fetch("/api/session", { credentials: "same-origin" });
   if (!resp.ok) throw new Error("could not load session");
@@ -147,12 +157,16 @@ async function boot(): Promise<void> {
     leafSpans: new Map(),
     refreshTimer: null,
     toastTimer: null,
+    agent: null,
+    pendingAgentRefresh: false,
+    agentFollowupTimer: null,
   };
   applyTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light", false);
   setRailCollapsed(false);
   $("doc-path").textContent = state.session.documentPath;
   setupListeners();
   await refreshAll(true);
+  await refreshAgent();
   connectEvents();
 }
 
@@ -167,6 +181,7 @@ function connectEvents(): void {
     }
     if (!data || data.type === "hello") return;
     if (data.sessionId && data.sessionId !== state.session.id) return;
+    if (data.type === "agent") state.pendingAgentRefresh = true;
     scheduleRefresh();
   };
   es.onerror = () => {
@@ -183,6 +198,10 @@ function scheduleRefresh(): void {
     state.refreshTimer = null;
     try {
       await refreshAll(false);
+      if (state.pendingAgentRefresh) {
+        state.pendingAgentRefresh = false;
+        await refreshAgent();
+      }
       $("status-text").textContent = "";
     } catch (e) {
       $("status-text").textContent = `Refresh failed: ${errorMessage(e)}`;
@@ -1045,6 +1064,412 @@ function showPopover(sel: ResolvedSelection, rect: DOMRect): void {
   popover.style.top = `${top}px`;
 }
 
+// --- Agent context controls ---
+
+function fmtTokens(n: number): string {
+  if (!isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(Math.round(n));
+}
+
+function modelKey(providerId: string, modelId: string): string {
+  return JSON.stringify([providerId, modelId]);
+}
+
+function parseModelKey(value: string): [string, string] | null {
+  try {
+    const parsed = JSON.parse(value);
+    if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+      return [parsed[0], parsed[1]];
+    }
+  } catch {
+    // Ignore malformed option values.
+  }
+  return null;
+}
+
+function findAgentModel(agent: AgentView | null, sel?: ModelSelection): ModelOption | undefined {
+  if (!agent || !sel) return undefined;
+  return agent.models.find((m) => m.providerId === sel.providerId && m.modelId === sel.modelId);
+}
+
+function agentModelName(agent: AgentView | null): string {
+  const sel = agent?.current;
+  if (!sel) return "Agent";
+  const opt = findAgentModel(agent, sel);
+  return opt?.name || sel.modelId || "Agent";
+}
+
+function variantLabel(v: string): string {
+  if (!v) return "Default";
+  return v.charAt(0).toUpperCase() + v.slice(1);
+}
+
+function contextPercent(ctx?: AgentContextUsage): number | null {
+  if (!ctx || !ctx.available || !ctx.max || ctx.max <= 0) return null;
+  return Math.max(0, Math.min(100, Math.round((ctx.used / ctx.max) * 100)));
+}
+
+function isContextWarning(ctx?: AgentContextUsage): boolean {
+  if (!ctx || !ctx.available || !ctx.max || ctx.max <= 0) return false;
+  if (ctx.used / ctx.max >= 0.8) return true;
+  return !!ctx.compactionTrigger && ctx.used >= ctx.compactionTrigger;
+}
+
+function isContextDanger(ctx?: AgentContextUsage): boolean {
+  return !!ctx && ctx.available && ctx.max > 0 && ctx.used / ctx.max >= 0.95;
+}
+
+async function refreshAgent(): Promise<void> {
+  try {
+    state.agent = await state.api.getAgent();
+    renderAgent();
+  } catch (e) {
+    if (!state.agent) {
+      state.agent = {
+        available: false,
+        busy: false,
+        pending: 0,
+        compacting: false,
+        canCompact: false,
+        compactReason: "Agent state unavailable",
+        models: [],
+        error: errorMessage(e),
+      };
+    }
+    renderAgent();
+  }
+  scheduleAgentFollowup();
+}
+
+function scheduleAgentFollowup(): void {
+  if (state.agentFollowupTimer !== null) {
+    window.clearTimeout(state.agentFollowupTimer);
+    state.agentFollowupTimer = null;
+  }
+  const agent = state.agent;
+  if (!agent || (!agent.compacting && !agent.busy)) return;
+  state.agentFollowupTimer = window.setTimeout(async () => {
+    state.agentFollowupTimer = null;
+    await refreshAgent();
+  }, 1200);
+}
+
+function renderAgent(): void {
+  const btn = $("agent-btn") as HTMLButtonElement;
+  const modelEl = $("agent-chip-model");
+  const effortEl = $("agent-chip-effort");
+  const fill = $("agent-chip-fill") as HTMLElement;
+  const pctEl = $("agent-chip-pct");
+  const agent = state.agent;
+  btn.classList.remove("unavailable", "warning", "danger", "compacting", "active");
+  btn.classList.toggle("active", !agentPanel.hidden);
+  if (!agent) {
+    modelEl.textContent = "Agent";
+    effortEl.hidden = true;
+    fill.style.width = "0%";
+    pctEl.textContent = "";
+    btn.title = "Agent model and context";
+    if (!agentPanel.hidden) renderAgentPanel();
+    return;
+  }
+  if (!agent.available) {
+    modelEl.textContent = "Agent off";
+    effortEl.hidden = true;
+    fill.style.width = "0%";
+    pctEl.textContent = "";
+    btn.classList.add("unavailable");
+    btn.title = agent.compactReason || "Agent is not configured";
+    if (!agentPanel.hidden) renderAgentPanel();
+    return;
+  }
+  modelEl.textContent = agentModelName(agent);
+  const opt = findAgentModel(agent, agent.current);
+  const variants = opt?.variants || [];
+  const effort = agent.current?.variant || "";
+  if (effort) {
+    effortEl.hidden = false;
+    effortEl.textContent = effort;
+  } else if (variants.length > 0) {
+    effortEl.hidden = false;
+    effortEl.textContent = "default";
+  } else {
+    effortEl.hidden = true;
+    effortEl.textContent = "";
+  }
+  const pct = contextPercent(agent.context);
+  if (pct === null) {
+    fill.style.width = "0%";
+    pctEl.textContent = agent.context && agent.context.max > 0 ? "—" : "";
+  } else {
+    fill.style.width = `${pct}%`;
+    pctEl.textContent = `${pct}%`;
+  }
+  if (isContextDanger(agent.context)) btn.classList.add("danger");
+  else if (isContextWarning(agent.context)) btn.classList.add("warning");
+  if (agent.compacting) btn.classList.add("compacting");
+  const ctx = agent.context;
+  const contextTitle = ctx && ctx.max > 0
+    ? ctx.available
+      ? `${ctx.used.toLocaleString()} / ${ctx.max.toLocaleString()} tokens (${pct ?? 0}%)`
+      : `${ctx.max.toLocaleString()} token context; usage unavailable`
+    : "No context data";
+  btn.title = `${agentModelName(agent)}${effort ? ` · ${effort}` : ""} · ${contextTitle}`;
+  if (!agentPanel.hidden) renderAgentPanel();
+}
+
+function renderAgentPanel(): void {
+  if (agentPanel.hidden) return;
+  const agent = state.agent;
+  agentPanel.innerHTML = "";
+  const header = el("div", "agent-panel-header");
+  header.appendChild(el("span", "agent-panel-title", "Agent context"));
+  const close = el("button", "icon-btn small", "✕");
+  close.type = "button";
+  close.title = "Close";
+  close.setAttribute("aria-label", "Close agent context");
+  close.onclick = () => setAgentPanelOpen(false);
+  header.appendChild(close);
+  agentPanel.appendChild(header);
+
+  if (!agent) {
+    agentPanel.appendChild(el("div", "agent-panel-note", "Loading agent state…"));
+    positionAgentPanel();
+    return;
+  }
+  if (!agent.available) {
+    agentPanel.appendChild(el("div", "agent-panel-note", agent.compactReason || "Agent is not configured for this review session."));
+    positionAgentPanel();
+    return;
+  }
+  if (agent.error) {
+    agentPanel.appendChild(el("div", "agent-panel-error", `Agent error: ${agent.error}`));
+  }
+
+  const form = el("div", "agent-form");
+  const current = agent.current;
+
+  const modelField = el("label", "agent-field");
+  modelField.appendChild(el("span", "agent-field-label", "Model"));
+  const modelSel = document.createElement("select");
+  modelSel.id = "agent-model-select";
+  modelSel.setAttribute("aria-label", "Agent model");
+  const curKey = current ? modelKey(current.providerId, current.modelId) : "";
+  const currentOpt = findAgentModel(agent, current);
+  if (agent.models.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "No models available";
+    modelSel.appendChild(opt);
+  } else {
+    if (curKey && !currentOpt) {
+      const opt = document.createElement("option");
+      opt.value = curKey;
+      opt.textContent = current ? `${current.modelId} (current)` : "Current model";
+      modelSel.appendChild(opt);
+    }
+    const groups = new Map<string, HTMLOptGroupElement>();
+    for (const m of agent.models) {
+      let group = groups.get(m.providerId);
+      if (!group) {
+        group = document.createElement("optgroup");
+        group.label = m.providerId;
+        groups.set(m.providerId, group);
+        modelSel.appendChild(group);
+      }
+      const opt = document.createElement("option");
+      opt.value = modelKey(m.providerId, m.modelId);
+      opt.textContent = m.name || m.modelId;
+      if (m.contextLimit > 0) opt.title = `${fmtTokens(m.contextLimit)} token context`;
+      group.appendChild(opt);
+    }
+    if (curKey) modelSel.value = curKey;
+  }
+  modelSel.disabled = agentControlBusy || agent.compacting || agent.models.length === 0;
+  modelSel.onchange = () => {
+    const parsed = parseModelKey(modelSel.value);
+    if (!parsed) return;
+    void changeAgentModel({ providerId: parsed[0], modelId: parsed[1], variant: "" });
+  };
+  modelField.appendChild(modelSel);
+  form.appendChild(modelField);
+
+  const effortField = el("label", "agent-field");
+  effortField.appendChild(el("span", "agent-field-label", "Effort"));
+  const effortSel = document.createElement("select");
+  effortSel.id = "agent-effort-select";
+  effortSel.setAttribute("aria-label", "Agent effort");
+  const variants = currentOpt?.variants || [];
+  if (variants.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "Not supported by this model";
+    effortSel.appendChild(opt);
+    effortSel.disabled = true;
+  } else {
+    const def = document.createElement("option");
+    def.value = "";
+    def.textContent = "Default";
+    effortSel.appendChild(def);
+    for (const v of variants) {
+      const opt = document.createElement("option");
+      opt.value = v;
+      opt.textContent = variantLabel(v);
+      effortSel.appendChild(opt);
+    }
+    effortSel.value = current?.variant && variants.includes(current.variant) ? current.variant : "";
+    effortSel.disabled = agentControlBusy || agent.compacting;
+    effortSel.onchange = () => {
+      if (!current) return;
+      void changeAgentModel({ providerId: current.providerId, modelId: current.modelId, variant: effortSel.value });
+    };
+  }
+  effortField.appendChild(effortSel);
+  form.appendChild(effortField);
+  agentPanel.appendChild(form);
+
+  const ctxBox = el("div", "agent-context");
+  const row = el("div", "agent-context-row");
+  row.appendChild(el("span", "agent-field-label", "Context"));
+  const value = el("span", "agent-context-value");
+  value.id = "agent-context-value";
+  const ctx = agent.context;
+  const pct = contextPercent(ctx);
+  if (ctx && ctx.max > 0) {
+    if (ctx.available) {
+      value.textContent = `${fmtTokens(ctx.used)} / ${fmtTokens(ctx.max)}${pct !== null ? ` (${pct}%)` : ""}`;
+      value.title = `${ctx.used.toLocaleString()} / ${ctx.max.toLocaleString()} tokens`;
+    } else {
+      value.textContent = `— / ${fmtTokens(ctx.max)}`;
+      value.title = "Context usage unavailable";
+    }
+  } else {
+    value.textContent = "No context data";
+  }
+  row.appendChild(value);
+  ctxBox.appendChild(row);
+  const bar = el("div", "agent-progress");
+  const barFill = el("div", "agent-progress-fill");
+  barFill.id = "agent-context-bar";
+  barFill.style.width = `${pct ?? 0}%`;
+  if (isContextDanger(ctx)) barFill.classList.add("danger");
+  else if (isContextWarning(ctx)) barFill.classList.add("warning");
+  bar.appendChild(barFill);
+  ctxBox.appendChild(bar);
+  const metaParts: string[] = [];
+  if (ctx?.available) {
+    if (ctx.compactionTrigger) metaParts.push(`Compaction at ${fmtTokens(ctx.compactionTrigger)}`);
+    if (ctx.compactionCount > 0) metaParts.push(`${ctx.compactionCount} compaction${ctx.compactionCount === 1 ? "" : "s"}`);
+  } else if (ctx && ctx.max > 0) {
+    metaParts.push("Usage unavailable");
+  }
+  if (agent.compacting) metaParts.push("Compacting…");
+  if (metaParts.length > 0) {
+    const meta = el("div", "agent-context-meta", metaParts.join(" · "));
+    meta.id = "agent-context-meta";
+    ctxBox.appendChild(meta);
+  }
+  agentPanel.appendChild(ctxBox);
+
+  if (agent.compactionError) {
+    agentPanel.appendChild(el("div", "agent-panel-error", `Compaction failed: ${agent.compactionError}`));
+  }
+
+  const actions = el("div", "agent-actions");
+  const compactBtn = el("button", "btn primary");
+  compactBtn.type = "button";
+  compactBtn.id = "agent-compact-btn";
+  compactBtn.textContent = agent.compacting ? "Compacting…" : "Compact session";
+  compactBtn.disabled = !agent.canCompact || agentControlBusy;
+  compactBtn.title = agent.compactReason || "Summarize the conversation to free context";
+  compactBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    void compactSessionAction();
+  };
+  actions.appendChild(compactBtn);
+  agentPanel.appendChild(actions);
+  agentPanel.appendChild(
+    el(
+      "div",
+      "agent-hint",
+      "Summarizes the conversation to free context. Replying in an older comment thread automatically re-sends that thread's history.",
+    ),
+  );
+  positionAgentPanel();
+}
+
+function positionAgentPanel(): void {
+  if (agentPanel.hidden) return;
+  const btnRect = $("agent-btn").getBoundingClientRect();
+  const panelRect = agentPanel.getBoundingClientRect();
+  let left = btnRect.right - panelRect.width;
+  left = Math.max(8, Math.min(left, window.innerWidth - panelRect.width - 8));
+  let top = btnRect.bottom + 8;
+  if (top + panelRect.height > window.innerHeight - 8) {
+    top = Math.max(8, btnRect.top - panelRect.height - 8);
+  }
+  agentPanel.style.left = `${left}px`;
+  agentPanel.style.top = `${top}px`;
+}
+
+function setAgentPanelOpen(open: boolean): void {
+  agentPanel.hidden = !open;
+  const btn = $("agent-btn");
+  btn.setAttribute("aria-expanded", String(open));
+  btn.classList.toggle("active", open);
+  if (open) {
+    renderAgentPanel();
+    positionAgentPanel();
+  }
+}
+
+async function changeAgentModel(sel: ModelSelection): Promise<void> {
+  if (agentControlBusy) return;
+  agentControlBusy = true;
+  renderAgent();
+  try {
+    const view = await state.api.setAgentModel(sel);
+    state.agent = view;
+    const name = agentModelName(view);
+    toast(`Agent model set to ${name}${view.current?.variant ? ` · ${view.current.variant}` : ""}`);
+  } catch (e) {
+    toast(`Could not change model: ${errorMessage(e)}`);
+    try {
+      state.agent = await state.api.getAgent();
+    } catch {
+      // Keep the previous state.
+    }
+  } finally {
+    agentControlBusy = false;
+    renderAgent();
+    scheduleAgentFollowup();
+  }
+}
+
+async function compactSessionAction(): Promise<void> {
+  const agent = state.agent;
+  if (!agent || !agent.canCompact || agentControlBusy) return;
+  agentControlBusy = true;
+  renderAgent();
+  try {
+    const view = await state.api.compactSession();
+    state.agent = view;
+    toast("Compacting session…");
+  } catch (e) {
+    toast(`Compaction failed: ${errorMessage(e)}`);
+    try {
+      state.agent = await state.api.getAgent();
+    } catch {
+      // Keep the previous state.
+    }
+  } finally {
+    agentControlBusy = false;
+    renderAgent();
+    scheduleAgentFollowup();
+  }
+}
+
 // --- Event listeners ---
 
 function setupListeners(): void {
@@ -1052,6 +1477,13 @@ function setupListeners(): void {
     $("outline").classList.toggle("collapsed");
   };
   $("theme-toggle").onclick = () => applyTheme(state.theme === "dark" ? "light" : "dark");
+  $("agent-btn").onclick = (ev) => {
+    ev.stopPropagation();
+    setAgentPanelOpen(agentPanel.hidden);
+  };
+  window.addEventListener("resize", () => {
+    if (!agentPanel.hidden) positionAgentPanel();
+  });
   $("rail-toggle").onclick = () => setRailCollapsed(!state.railCollapsed);
   $("rail-close").onclick = () => setRailCollapsed(true);
   $("modal-close").onclick = () => closeModal();
@@ -1062,6 +1494,7 @@ function setupListeners(): void {
     if (ev.key === "Escape") {
       if (!modal.hidden) closeModal();
       else if (!popover.hidden) hidePopover();
+      else if (!agentPanel.hidden) setAgentPanelOpen(false);
     }
   });
 
@@ -1088,11 +1521,14 @@ function setupListeners(): void {
   });
 
   document.addEventListener("mousedown", (ev) => {
-    if (popover.hidden) return;
-    if (popover.contains(ev.target as Node)) return;
-    if (article.contains(ev.target as Node)) return;
-    // Clicking elsewhere dismisses the popover but keeps lastSelection for reply attach.
-    hidePopover();
+    const target = ev.target as Node;
+    if (!popover.hidden && !popover.contains(target) && !article.contains(target)) {
+      // Clicking elsewhere dismisses the popover but keeps lastSelection for reply attach.
+      hidePopover();
+    }
+    if (!agentPanel.hidden && !agentPanel.contains(target) && !$("agent-btn").contains(target)) {
+      setAgentPanelOpen(false);
+    }
   });
 }
 

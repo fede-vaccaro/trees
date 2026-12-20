@@ -184,10 +184,12 @@ func statusForErr(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, session.ErrBusy):
 		return http.StatusConflict
-	case errors.Is(err, session.ErrEmptyComment), errors.Is(err, session.ErrInvalidSelection):
+	case errors.Is(err, session.ErrEmptyComment), errors.Is(err, session.ErrInvalidSelection), errors.Is(err, session.ErrInvalidModel):
 		return http.StatusBadRequest
 	case errors.Is(err, session.ErrNeedsPermission):
 		return http.StatusConflict
+	case errors.Is(err, session.ErrAgentUnavailable):
+		return http.StatusServiceUnavailable
 	default:
 		return http.StatusInternalServerError
 	}
@@ -279,6 +281,40 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"session": sess, "references": refs})
 	case len(parts) == 2 && parts[1] == "document" && r.Method == http.MethodGet:
 		view, err := s.mgr.ViewDocument(r.Context(), sessionID)
+		if err != nil {
+			writeError(w, statusForErr(err), err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, view)
+	case len(parts) == 2 && parts[1] == "agent" && r.Method == http.MethodGet:
+		view, err := s.mgr.AgentState(r.Context(), sessionID)
+		if err != nil {
+			writeError(w, statusForErr(err), err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, view)
+	case len(parts) == 3 && parts[1] == "agent" && parts[2] == "model" && (r.Method == http.MethodPut || r.Method == http.MethodPost):
+		if !s.authorized(r) {
+			writeError(w, http.StatusUnauthorized, "missing or invalid token")
+			return
+		}
+		var req session.ModelSelection
+		if err := decodeBody(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		view, err := s.mgr.SelectModel(r.Context(), sessionID, req)
+		if err != nil {
+			writeError(w, statusForErr(err), err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, view)
+	case len(parts) == 3 && parts[1] == "agent" && parts[2] == "compact" && r.Method == http.MethodPost:
+		if !s.authorized(r) {
+			writeError(w, http.StatusUnauthorized, "missing or invalid token")
+			return
+		}
+		view, err := s.mgr.CompactSession(r.Context(), sessionID)
 		if err != nil {
 			writeError(w, statusForErr(err), err.Error())
 			return

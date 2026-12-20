@@ -52,6 +52,13 @@
         <span class="doc-path" id="doc-path"></span>
         <span class="status-text" id="status-text"></span>
       </div>
+      <button id="agent-btn" class="agent-chip" type="button" aria-haspopup="dialog" aria-expanded="false" title="Agent model and context">
+        <span class="agent-chip-dot" aria-hidden="true"></span>
+        <span id="agent-chip-model" class="agent-chip-model">Agent</span>
+        <span id="agent-chip-effort" class="agent-chip-effort" hidden></span>
+        <span class="agent-chip-meter" aria-hidden="true"><span id="agent-chip-fill" class="agent-chip-fill"></span></span>
+        <span id="agent-chip-pct" class="agent-chip-pct"></span>
+      </button>
       <div class="revision-control">
         <label for="revision-select" class="muted-label">Revision</label>
         <select id="revision-select"></select>
@@ -91,6 +98,7 @@
     </div>
   </div>
   <div id="selection-popover" class="selection-popover" hidden></div>
+  <div id="agent-panel" class="agent-panel" role="dialog" aria-label="Agent context" hidden></div>
   <div id="highlight-tooltip" class="highlight-tooltip" hidden></div>
   <div id="modal" class="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true">

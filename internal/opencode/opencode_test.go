@@ -116,6 +116,14 @@ type fakeServer struct {
 	paginate     int
 	closeAfter   int // close SSE stream after this many events for reconnect test
 	srv          *httptest.Server
+
+	models        []ModelInfo
+	defaultModel  *ModelInfo
+	contextUsage  ContextUsage
+	activeIDs     []string
+	modelLocation string
+	lastModelRef  *ModelRef
+	compactCalls  int
 }
 
 func newFakeServer(t *testing.T) *fakeServer {
@@ -146,6 +154,17 @@ func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && path == "/api/agent":
 		json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "trees"}}})
+		return
+	case r.Method == http.MethodGet && path == "/api/model":
+		f.modelLocation = r.URL.Query().Get("location[directory]")
+		json.NewEncoder(w).Encode(map[string]any{"data": f.models})
+		return
+	case r.Method == http.MethodGet && path == "/api/model/default":
+		f.modelLocation = r.URL.Query().Get("location[directory]")
+		json.NewEncoder(w).Encode(map[string]any{"data": f.defaultModel})
+		return
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/experimental/session/") && strings.HasSuffix(path, "/context/usage"):
+		json.NewEncoder(w).Encode(map[string]any{"data": f.contextUsage})
 		return
 	case r.Method == http.MethodPost && path == "/api/session":
 		var body struct{ ID, Title, Agent string }
@@ -275,6 +294,37 @@ func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && len(parts) == 2 && parts[1] == "interrupt":
 		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{}})
 		return
+	case r.Method == http.MethodPost && len(parts) == 2 && parts[1] == "model":
+		var body struct {
+			Model ModelRef `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, `{"message":"bad body"}`, http.StatusBadRequest)
+			return
+		}
+		f.lastModelRef = &body.Model
+		sess := f.sessions[sessionID]
+		m := body.Model
+		sess.Model = &m
+		f.sessions[sessionID] = sess
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case r.Method == http.MethodPost && len(parts) == 2 && parts[1] == "compact":
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, `{"message":"Expected object"}`, http.StatusBadRequest)
+			return
+		}
+		f.compactCalls++
+		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": "msg_comp", "sessionID": sessionID, "type": "compaction"}})
+		return
+	case r.Method == http.MethodGet && len(parts) == 2 && parts[1] == "context":
+		data := make([]map[string]any, 0, len(f.activeIDs))
+		for _, id := range f.activeIDs {
+			data = append(data, map[string]any{"id": id, "type": "user"})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": data})
+		return
 	}
 	http.NotFound(w, r)
 }
@@ -382,6 +432,69 @@ func TestClientAPI(t *testing.T) {
 	ids, err := c.AgentIDs(ctx)
 	if err != nil || len(ids) != 1 || ids[0] != "trees" {
 		t.Errorf("agent ids = %v %v", ids, err)
+	}
+}
+
+func TestClientModelsContextCompaction(t *testing.T) {
+	f := newFakeServer(t)
+	f.models = []ModelInfo{
+		{
+			ID: "vllm/mimir", ModelID: "vllm/mimir", ProviderID: "cubbit", Name: "Mimir",
+			Limit:    ModelLimit{Context: 917504, Output: 131072},
+			Variants: []ModelVariant{{ID: "none"}, {ID: "high"}},
+		},
+	}
+	f.defaultModel = &f.models[0]
+	f.contextUsage = ContextUsage{
+		SessionID:       "ses_ctx",
+		EstimatedTotal:  12000,
+		Compacted:       true,
+		CompactionCount: 2,
+	}
+	f.contextUsage.Window.Measured = 11000
+	f.contextUsage.Window.Limit = 917504
+	f.contextUsage.Window.CompactionTrigger = 779879
+	f.contextUsage.Window.Reserve = 137625
+	f.contextUsage.Window.Model = &ModelRef{ID: "vllm/mimir", ProviderID: "cubbit", Variant: "high"}
+	f.activeIDs = []string{"msg_u1", "msg_a1"}
+	c := NewClient(f.srv.URL, f.password)
+	ctx := context.Background()
+
+	models, err := c.Models(ctx, "/repo")
+	if err != nil || len(models) != 1 || models[0].Name != "Mimir" || len(models[0].Variants) != 2 || models[0].Limit.Context != 917504 {
+		t.Fatalf("models = %+v err=%v", models, err)
+	}
+	if f.modelLocation != "/repo" {
+		t.Errorf("model location query = %q", f.modelLocation)
+	}
+	dm, err := c.DefaultModel(ctx, "/repo")
+	if err != nil || dm == nil || dm.ID != "vllm/mimir" {
+		t.Fatalf("default model = %+v err=%v", dm, err)
+	}
+
+	// Create a session, switch its model/variant, then query context and compact.
+	if _, err := c.CreateSession(ctx, "ses_ctx", "doc", "trees"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SwitchModel(ctx, "ses_ctx", ModelRef{ID: "vllm/mimir", ProviderID: "cubbit", Variant: "high"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.lastModelRef == nil || f.lastModelRef.ID != "vllm/mimir" || f.lastModelRef.ProviderID != "cubbit" || f.lastModelRef.Variant != "high" {
+		t.Errorf("switch model ref = %+v", f.lastModelRef)
+	}
+	usage, err := c.ContextUsage(ctx, "ses_ctx")
+	if err != nil || usage.EstimatedTotal != 12000 || usage.Window.Limit != 917504 || !usage.Compacted || usage.CompactionCount != 2 || usage.Window.Model.Variant != "high" {
+		t.Fatalf("usage = %+v err=%v", usage, err)
+	}
+	ids, err := c.ActiveContextIDs(ctx, "ses_ctx")
+	if err != nil || len(ids) != 2 || !ids["msg_u1"] || !ids["msg_a1"] {
+		t.Fatalf("active ids = %+v err=%v", ids, err)
+	}
+	if err := c.Compact(ctx, "ses_ctx"); err != nil {
+		t.Fatal(err)
+	}
+	if f.compactCalls != 1 {
+		t.Errorf("compact calls = %d", f.compactCalls)
 	}
 }
 

@@ -370,6 +370,8 @@ func TestBrowserTopbarStableLayout(t *testing.T) {
 		AgentH  float64 `json:"agentH"`
 		RevH    float64 `json:"revH"`
 		MaxR    float64 `json:"maxR"`
+		PathMid float64 `json:"pathMid"`
+		BarMid  float64 `json:"barMid"`
 	}
 	evalJSON(t, ctx, `(() => {
 		const rect = (sel) => document.querySelector(sel).getBoundingClientRect();
@@ -390,10 +392,15 @@ func TestBrowserTopbarStableLayout(t *testing.T) {
 			agentH: agent.height,
 			revH: rev.height,
 			maxR,
+			pathMid: path.top + path.height / 2,
+			barMid: tb.top + tb.height / 2,
 		};
 	})()`, &box)
 	if box.TopbarH > 66 || box.DocW < 120 || box.PathW < 100 || box.AgentH > 36 || box.RevH > 36 || box.MaxR > box.Inner+1 {
 		t.Errorf("topbar layout at 900px = %+v", box)
+	}
+	if diff := box.PathMid - box.BarMid; diff < -2 || diff > 2 {
+		t.Errorf("document path is vertically decentered by %.1fpx: %+v", diff, box)
 	}
 }
 

@@ -221,9 +221,10 @@ against the current document and sent with current context, or parked as
 
 ## OpenCode integration
 
-The first backend uses OpenCode's local HTTP API, not a terminal scraping
-layer. The adapter needs sessions, prompt submission with a caller-supplied
-message ID, session messages, events, interruption and permission handling.
+The first backend uses OpenCode's local HTTP API rather than driving its CLI
+and parsing terminal output. The adapter needs sessions, prompt submission with
+a caller-supplied message ID, session messages, events, interruption and
+permission handling.
 
 The application starts a managed OpenCode server for an active review session
 with an app-generated configuration overlay. That gives each session its own

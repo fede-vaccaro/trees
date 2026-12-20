@@ -510,13 +510,22 @@ function renderRevisionControl() {
     sel.appendChild(opt);
   }
   if (state.selectedRevisionId) sel.value = state.selectedRevisionId;
+  const restoreBtn = $("restore-btn");
+  const updateRestoreState = () => {
+    const latest = state.revisions.length ? state.revisions[0].id : "";
+    const isCurrent = !state.selectedRevisionId || state.selectedRevisionId === latest;
+    restoreBtn.disabled = isCurrent;
+    restoreBtn.title = isCurrent ? "Already the current revision" : "Restore this revision as a new revision";
+  };
+  updateRestoreState();
   sel.onchange = () => {
     state.selectedRevisionId = sel.value;
+    updateRestoreState();
   };
   $("view-diff-btn").onclick = () => {
     if (state.selectedRevisionId) void openDiff(state.selectedRevisionId);
   };
-  $("restore-btn").onclick = () => {
+  restoreBtn.onclick = () => {
     if (state.selectedRevisionId) void restoreRevision(state.selectedRevisionId);
   };
 }
@@ -542,7 +551,11 @@ async function openDiff(revId) {
       modalBody.appendChild(pre);
       viewBtn.disabled = true;
     };
-    const restoreBtn = el("button", "btn primary", "Restore this revision");
+    const latest = state.revisions.length ? state.revisions[0].id : "";
+    const isCurrent = detail.revision.id === latest;
+    const restoreBtn = el("button", "btn primary", isCurrent ? "Current revision" : "Restore this revision");
+    restoreBtn.disabled = isCurrent;
+    restoreBtn.title = isCurrent ? "Already the current revision" : "Restore this revision as a new revision";
     restoreBtn.onclick = () => void restoreRevision(detail.revision.id);
     actions.appendChild(viewBtn);
     actions.appendChild(restoreBtn);
@@ -552,12 +565,21 @@ async function openDiff(revId) {
     toast(`Could not load diff: ${errorMessage(e)}`);
   }
 }
-async function restoreRevision(revId) {
+async function restoreRevision(revId, successMessage) {
+  const latest = state.revisions.length ? state.revisions[0].id : "";
+  if (!revId) {
+    toast("Nothing to restore");
+    return;
+  }
+  if (revId === latest) {
+    toast("Already the current revision");
+    return;
+  }
   try {
     await state.api.restoreRevision(revId);
     modal.hidden = true;
     await refreshAll(false);
-    toast(`Restored revision ${shortId(revId)} as a new revision`);
+    toast(successMessage || `Restored revision ${shortId(revId)} as a new revision`);
   } catch (e) {
     toast(`Restore failed: ${errorMessage(e)}`);
   }
@@ -875,13 +897,18 @@ function renderEditCard(th, item, revId) {
     ev.stopPropagation();
     void openDiff(revId);
   };
-  const restore = el("button", "btn", "Restore");
-  restore.onclick = (ev) => {
+  const baseRevId = item.baseRevisionId || rev?.parentId || "";
+  const revert = el("button", "btn", "Revert");
+  revert.disabled = !baseRevId;
+  revert.title = baseRevId ? `Restore the document to before this change (revision ${shortId(baseRevId)})` : "No earlier revision to restore";
+  revert.onclick = (ev) => {
     ev.stopPropagation();
-    void restoreRevision(revId);
+    if (baseRevId) {
+      void restoreRevision(baseRevId, `Reverted change; restored revision ${shortId(baseRevId)} as a new revision`);
+    }
   };
   row.appendChild(view);
-  row.appendChild(restore);
+  row.appendChild(revert);
   card.appendChild(row);
   return card;
 }

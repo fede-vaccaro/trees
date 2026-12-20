@@ -15,6 +15,7 @@ import (
 	"github.com/chromedp/chromedp"
 
 	"trees/internal/session"
+	"trees/internal/store"
 )
 
 func findChrome() string {
@@ -435,10 +436,23 @@ func TestBrowserReaderCommentsAndHighlights(t *testing.T) {
 
 	// Revision control: view the latest diff (the external edit), then restore
 	// the initial revision and check the document and highlight move back.
+	// Restoring the already-current revision is disabled instead of a silent no-op.
+	if !evalBool(t, ctx, `(() => {
+		const btn = document.getElementById('restore-btn');
+		return btn.disabled && btn.title.includes('Already the current revision');
+	})()`) {
+		t.Error("restore button should be disabled for the current revision")
+	}
 	if !evalBool(t, ctx, `(() => { document.getElementById('view-diff-btn').click(); return true; })()`) {
 		t.Fatal("could not click View diff")
 	}
 	waitBrowser(t, ctx, "diff modal", "!document.getElementById('modal').hidden && document.querySelectorAll('#modal .diff-line').length > 0", 5*time.Second)
+	if !evalBool(t, ctx, `(() => {
+		const btn = [...document.querySelectorAll('#modal .modal-actions button')].find((b) => b.textContent.includes('Current revision'));
+		return !!btn && btn.disabled;
+	})()`) {
+		t.Error("diff modal restore should be disabled for the current revision")
+	}
 	var diffTexts []string
 	evalJSON(t, ctx, `[...document.querySelectorAll('#modal .diff-line.add')].map((e) => e.textContent)`, &diffTexts)
 	joined := strings.Join(diffTexts, "\n")
@@ -457,10 +471,12 @@ func TestBrowserReaderCommentsAndHighlights(t *testing.T) {
 		const sel = document.getElementById('revision-select');
 		sel.value = %s;
 		sel.dispatchEvent(new Event('change', {bubbles: true}));
-		document.getElementById('restore-btn').click();
+		const btn = document.getElementById('restore-btn');
+		if (btn.disabled) return false;
+		btn.click();
 		return true;
 	})()`, strconv.Quote(initialRev))) {
-		t.Fatal("could not click Restore")
+		t.Fatal("could not click Restore for an older revision")
 	}
 	waitBrowser(t, ctx, "document restored", "document.getElementById('document').textContent.includes('Hello bold world') && !document.getElementById('document').textContent.includes('there bold')", 5*time.Second)
 	diskAfter, _ := os.ReadFile(tc.docPath)
@@ -482,6 +498,89 @@ func TestBrowserReaderCommentsAndHighlights(t *testing.T) {
 	revsAfter, _ := tc.mgr.ListRevisions(context.Background(), tc.sessionID)
 	if len(revsAfter) < 3 || revsAfter[0].RestoredFromID != initialRev {
 		t.Errorf("revisions after UI restore = %+v", revsAfter)
+	}
+}
+
+func TestBrowserRevertEdit(t *testing.T) {
+	chrome := findChrome()
+	if chrome == "" {
+		t.Skip("no Chrome/Chromium available for browser test")
+	}
+	content := "# Title\n\nOriginal text.\n"
+	newContent := content + "\nAdded by agent.\n"
+	tc := newServerTest(t, content)
+	bg := context.Background()
+	th, err := tc.mgr.CreateComment(bg, tc.sessionID, session.Selection{Start: 9, End: 23}, "Add a line")
+	if err != nil {
+		t.Fatal(err)
+	}
+	revs, err := tc.mgr.ListRevisions(bg, tc.sessionID)
+	if err != nil || len(revs) == 0 {
+		t.Fatalf("initial revisions = %+v, %v", revs, err)
+	}
+	initialRev := revs[0].ID
+	ths, err := tc.mgr.ListThreads(bg, tc.sessionID)
+	if err != nil || len(ths) != 1 || len(ths[0].QueueItems) == 0 {
+		t.Fatalf("thread after comment = %+v, %v", ths, err)
+	}
+	item := ths[0].QueueItems[0]
+	hash, err := tc.store.PutSnapshot([]byte(newContent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tc.docPath, []byte(newContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tc.store.FinishRun(store.FinishRunInput{
+		QueueItemID: item.ID,
+		ThreadID:    th.ID,
+		AgentBody:   "Added a line.",
+		Revision: &store.NewRevision{
+			SessionID:            tc.sessionID,
+			ParentID:             initialRev,
+			ContentHash:          hash,
+			Source:               "agent",
+			ProducingQueueItemID: item.ID,
+			Summary:              "Edited document (+2 lines)",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(),
+		chromedp.ExecPath(chrome),
+		chromedp.UserDataDir(t.TempDir()),
+		chromedp.Flag("headless", "new"),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.WindowSize(1200, 800),
+	)
+	defer cancelAlloc()
+	ctx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, 45*time.Second)
+	defer cancelTimeout()
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(tc.httpSrv.URL)); err != nil {
+		t.Fatal(err)
+	}
+	waitBrowser(t, ctx, "rendered with edit card", `document.querySelectorAll('#document [data-leaf]').length > 0 && !!document.querySelector('.edit-card')`, 10*time.Second)
+	waitBrowser(t, ctx, "added text rendered", "document.getElementById('document').textContent.includes('Added by agent.')", 5*time.Second)
+	if !evalBool(t, ctx, `(() => {
+		const btn = [...document.querySelectorAll('.edit-card button')].find((b) => b.textContent.trim() === 'Revert');
+		if (!btn || btn.disabled) return false;
+		btn.click();
+		return true;
+	})()`) {
+		t.Fatal("could not click Revert on the edit card")
+	}
+	waitBrowser(t, ctx, "edit reverted", "document.getElementById('document').textContent.includes('Original text.') && !document.getElementById('document').textContent.includes('Added by agent.')", 5*time.Second)
+	disk, _ := os.ReadFile(tc.docPath)
+	if string(disk) != content {
+		t.Errorf("disk after revert = %q", disk)
+	}
+	revsAfter, _ := tc.mgr.ListRevisions(bg, tc.sessionID)
+	if len(revsAfter) < 3 || revsAfter[0].RestoredFromID != initialRev {
+		t.Errorf("revisions after revert = %+v", revsAfter)
 	}
 }
 

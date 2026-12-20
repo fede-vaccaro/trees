@@ -56,9 +56,9 @@
       </a>
 
       <div class="nav-links">
+        <a href="#how">Workflow</a>
         <a href="#features">Features</a>
         <a href="#agent">Agent</a>
-        <a href="#how">How it works</a>
         <a href="#quickstart">Quick start</a>
       </div>
 
@@ -101,7 +101,7 @@
             View on GitHub
           </a>
           <a class="btn btn-secondary btn-large" href="#how">
-            See how it works
+            See the workflow
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
           </a>
         </div>
@@ -146,6 +146,68 @@ $ ./trees PLAN.md</code></pre>
           </div>
           <figcaption>Highlight a passage, talk it through in the thread, and review any edit before you keep it.</figcaption>
         </figure>
+      </div>
+    </section>
+
+    <section class="section workflow" id="how">
+      <div class="container">
+        <header class="section-head reveal">
+          <p class="eyebrow">The review loop</p>
+          <h2>From highlight to revision.</h2>
+          <p class="section-lede">
+            A review in trees moves in one simple loop, all in the same window.
+          </p>
+        </header>
+
+        <ol class="steps">
+          <li class="step reveal">
+            <span class="step-num">01</span>
+            <h3>Open your document</h3>
+            <p>Point trees at any Markdown file. It opens in your browser with a clean reading view, an outline and space for comments.</p>
+            <div class="step-example">
+              <span class="ex-label">Opened</span>
+              <span class="ex-file">docs/design.md</span>
+            </div>
+            <span class="step-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+            </span>
+          </li>
+          <li class="step reveal">
+            <span class="step-num">02</span>
+            <h3>Highlight and comment</h3>
+            <p>Select a passage and say what you think: a question, a suggestion or a request for a rewrite. The comment stays attached to the text.</p>
+            <div class="step-example">
+              <span class="ex-label">Selected passage</span>
+              <span class="ex-highlight">…the way you would a shared doc…</span>
+              <span class="ex-comment">“Can we make this shorter?”</span>
+            </div>
+            <span class="step-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+            </span>
+          </li>
+          <li class="step reveal">
+            <span class="step-num">03</span>
+            <h3>Get an answer or an edit</h3>
+            <p>The agent replies in the thread. When you ask for a change, it edits the document and records the result as a new revision.</p>
+            <div class="step-example agent">
+              <span class="ex-label">Agent</span>
+              <span>Shortened the paragraph and kept your tone.</span>
+              <span class="ex-meta">New revision · +24 −38</span>
+            </div>
+            <span class="step-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+            </span>
+          </li>
+          <li class="step reveal">
+            <span class="step-num">04</span>
+            <h3>Review and keep going</h3>
+            <p>Compare the diff, restore or revert anything you don't want, and continue the conversation. Your Git history stays untouched.</p>
+            <div class="step-example">
+              <span class="ex-label">Revision</span>
+              <span class="ex-actions"><span class="ex-pill">View diff</span><span class="ex-pill">Restore</span><span class="ex-pill">Follow up</span></span>
+            </div>
+          </li>
+        </ol>
       </div>
     </section>
 
@@ -237,41 +299,6 @@ $ ./trees PLAN.md</code></pre>
             <figcaption>Model, effort, context and compaction—together in one panel.</figcaption>
           </figure>
         </div>
-      </div>
-    </section>
-
-    <section class="section" id="how">
-      <div class="container">
-        <header class="section-head reveal">
-          <p class="eyebrow">How it works</p>
-          <h2>From highlight to revision.</h2>
-          <p class="section-lede">
-            Four simple steps, all in the same window.
-          </p>
-        </header>
-
-        <ol class="steps">
-          <li class="step reveal">
-            <span class="step-num">01</span>
-            <h3>Open your document</h3>
-            <p>Point trees at any Markdown file. It opens in your browser with a clean reading view, an outline and space for comments.</p>
-          </li>
-          <li class="step reveal">
-            <span class="step-num">02</span>
-            <h3>Highlight and comment</h3>
-            <p>Select a passage and say what you think—a question, a suggestion or a request for a rewrite. The comment stays attached to the text.</p>
-          </li>
-          <li class="step reveal">
-            <span class="step-num">03</span>
-            <h3>Get an answer or an edit</h3>
-            <p>The agent replies in the thread. When you ask for a change, it edits the document and records the result as a new revision.</p>
-          </li>
-          <li class="step reveal">
-            <span class="step-num">04</span>
-            <h3>Review and keep going</h3>
-            <p>Compare the diff, restore or revert anything you don't want, and continue the conversation. Your Git history stays untouched.</p>
-          </li>
-        </ol>
       </div>
     </section>
 

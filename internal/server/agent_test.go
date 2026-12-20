@@ -335,6 +335,68 @@ func waitForTest(t *testing.T, timeout time.Duration, what string, cond func() b
 	t.Fatalf("timed out waiting for %s", what)
 }
 
+func TestBrowserTopbarStableLayout(t *testing.T) {
+	chrome := findChrome()
+	if chrome == "" {
+		t.Skip("no Chrome/Chromium available for browser test")
+	}
+	stub := newStubBackend()
+	tc := newServerTestWithBackend(t, "# Doc\n\nTarget text for the top bar.\n", stub)
+
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(),
+		chromedp.ExecPath(chrome),
+		chromedp.UserDataDir(t.TempDir()),
+		chromedp.Flag("headless", "new"),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.WindowSize(900, 800),
+	)
+	defer cancelAlloc()
+	ctx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, 40*time.Second)
+	defer cancelTimeout()
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(tc.httpSrv.URL)); err != nil {
+		t.Fatal(err)
+	}
+	waitBrowser(t, ctx, "agent chip in layout", `document.getElementById('agent-chip-model').textContent === 'Model A'`, 10*time.Second)
+	var box struct {
+		Inner   float64 `json:"inner"`
+		TopbarH float64 `json:"topbarH"`
+		DocW    float64 `json:"docW"`
+		DocH    float64 `json:"docH"`
+		PathW   float64 `json:"pathW"`
+		PathH   float64 `json:"pathH"`
+		AgentH  float64 `json:"agentH"`
+		RevH    float64 `json:"revH"`
+		MaxR    float64 `json:"maxR"`
+	}
+	evalJSON(t, ctx, `(() => {
+		const rect = (sel) => document.querySelector(sel).getBoundingClientRect();
+		const tb = rect('.topbar');
+		const doc = rect('.doc-title');
+		const path = rect('.doc-path');
+		const agent = rect('#agent-btn');
+		const rev = rect('.revision-control');
+		const children = [...document.querySelectorAll('.topbar > *')].filter((e) => !e.classList.contains('doc-title'));
+		const maxR = Math.max(...children.map((e) => e.getBoundingClientRect().right));
+		return {
+			inner: window.innerWidth,
+			topbarH: tb.height,
+			docW: doc.width,
+			docH: doc.height,
+			pathW: path.width,
+			pathH: path.height,
+			agentH: agent.height,
+			revH: rev.height,
+			maxR,
+		};
+	})()`, &box)
+	if box.TopbarH > 66 || box.DocW < 120 || box.PathW < 100 || box.AgentH > 36 || box.RevH > 36 || box.MaxR > box.Inner+1 {
+		t.Errorf("topbar layout at 900px = %+v", box)
+	}
+}
+
 func TestBrowserAgentContextPanel(t *testing.T) {
 	chrome := findChrome()
 	if chrome == "" {

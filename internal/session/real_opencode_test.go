@@ -150,6 +150,30 @@ func TestRealOpenCodeSpike(t *testing.T) {
 		t.Errorf("OpenCode session did not carry prior conversation history")
 	}
 
+	// 2b. Chat shares the same OpenCode session and sees the comment exchange.
+	chatView, err := mgr.CreateChatMessage(ctx, sess.ID, "Chat after comment")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatItem := chatView.QueueItems[0].ID
+	waitFor(t, 40*time.Second, "chat done", func() bool {
+		it, _ := st.GetQueueItem(chatItem)
+		return it != nil && (it.State == "done" || it.State == "failed")
+	})
+	if got := envItemState(st, chatItem); got != "done" {
+		t.Fatalf("chat state=%s err=%s", got, envItemError(st, chatItem))
+	}
+	if !fake.sawHistory("Chat after comment") {
+		t.Errorf("chat request did not carry prior comment context; requests:\n%s", fake.dump())
+	}
+	chatView, err = mgr.ChatThread(ctx, sess.ID)
+	if err != nil || len(chatView.Messages) != 2 || !strings.Contains(chatView.Messages[1].Body, "Fake answer") {
+		t.Fatalf("chat messages = %+v (%v)", chatView, err)
+	}
+	if sessRecChat, _ := st.GetSession(sess.ID); sessRecChat.OpenCodeSessionID != ocID {
+		t.Errorf("chat changed OpenCode session id: %q -> %q", ocID, sessRecChat.OpenCodeSessionID)
+	}
+
 	// 3. An agent edit is applied, revisioned and re-anchored.
 	th3, err := mgr.CreateComment(ctx, sess.ID, sel, "EDIT_TARGET")
 	if err != nil {

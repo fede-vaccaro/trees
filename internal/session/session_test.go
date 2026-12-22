@@ -32,6 +32,16 @@ func TestBuildPromptShape(t *testing.T) {
 	}
 }
 
+func TestBuildChatPromptShape(t *testing.T) {
+	got := BuildChatPrompt("/abs/doc.md", "What changed?")
+	want := "Document: /abs/doc.md\n" +
+		"Chat message: What changed?\n\n" +
+		"Reply in this session. Edit the document only if the chat message calls for a change."
+	if got != want {
+		t.Errorf("chat prompt mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
 type testEnv struct {
 	mgr     *Manager
 	st      *store.Store
@@ -609,6 +619,54 @@ func TestRestartReconciliation(t *testing.T) {
 	})
 }
 
+func TestChatSharesSessionAndQueuesWithComments(t *testing.T) {
+	content := "# Doc\n\nHello target world.\n"
+	env := newEnv(t, content)
+	th, err := env.mgr.CreateComment(env.ctx, env.sess.ID, Selection{Start: 6, End: 12}, "What does target mean?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "comment submit", func() bool { return env.fb.submitCount() == 1 })
+	commentSub := env.fb.submittedCopy()[0]
+
+	chat, err := env.mgr.CreateChatMessage(env.ctx, env.sess.ID, "And what did you answer?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chat.Messages) != 1 || chat.Messages[0].Author != "user" {
+		t.Fatalf("chat view after create = %+v", chat)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if env.fb.submitCount() != 1 {
+		t.Fatal("chat ran while a comment was still running")
+	}
+	threads, err := env.mgr.ListThreads(env.ctx, env.sess.ID)
+	if err != nil || len(threads) != 1 {
+		t.Fatalf("comment threads = %+v %v", threads, err)
+	}
+
+	env.fb.complete(commentSub.OCSessionID, commentSub.MessageID, "Target is the word.", nil)
+	waitFor(t, 2*time.Second, "comment done", func() bool { return env.queueState(th.QueueItems[0].ID).State == "done" })
+	waitFor(t, 2*time.Second, "chat submit", func() bool { return env.fb.submitCount() == 2 })
+	chatSub := env.fb.submittedCopy()[1]
+	if chatSub.OCSessionID != commentSub.OCSessionID {
+		t.Errorf("chat used OpenCode session %q, want shared %q", chatSub.OCSessionID, commentSub.OCSessionID)
+	}
+	if !strings.Contains(chatSub.Prompt, "Chat message: And what did you answer?") || !strings.Contains(chatSub.Prompt, "Document: "+env.docPath) {
+		t.Errorf("chat prompt = %q", chatSub.Prompt)
+	}
+	chatItem := chat.QueueItems[0].ID
+	env.fb.complete(chatSub.OCSessionID, chatSub.MessageID, "I said target is the word.", nil)
+	waitFor(t, 2*time.Second, "chat done", func() bool { return env.queueState(chatItem).State == "done" })
+	view, err := env.mgr.ChatThread(env.ctx, env.sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Messages) != 2 || view.Messages[1].Author != "agent" || view.Messages[1].Body != "I said target is the word." {
+		t.Errorf("chat messages = %+v", view.Messages)
+	}
+}
+
 func TestPermissionParkAndResume(t *testing.T) {
 	content := "Hello target world.\n"
 	env := newEnv(t, content)
@@ -1091,5 +1149,183 @@ func TestBuildPromptWithHistory(t *testing.T) {
 	}
 	if strings.Index(got, "Old question") > strings.Index(got, "Old answer") || strings.Index(got, "Old answer") > strings.Index(got, "New comment") {
 		t.Errorf("history out of order:\n%s", got)
+	}
+}
+
+func TestClearAndActivateSession(t *testing.T) {
+	content := "# Doc\n\nFirst passage here.\n\nSecond passage here.\n"
+	env := newEnv(t, content)
+	oldID := env.sess.ID
+
+	// Old session gets a comment, a chat exchange, references and model settings.
+	th, err := env.mgr.CreateComment(env.ctx, oldID, env.selection(t, content, "First passage"), "First question")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "old comment submit", func() bool { return env.fb.submitCount() == 1 })
+	ocID := env.fb.submittedCopy()[0].OCSessionID
+	env.fb.complete(ocID, env.fb.submittedCopy()[0].MessageID, "First answer", nil)
+	waitFor(t, 2*time.Second, "old comment done", func() bool { return env.queueState(th.QueueItems[0].ID).State == "done" })
+
+	chatView, err := env.mgr.CreateChatMessage(env.ctx, oldID, "Old chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "old chat submit", func() bool { return env.fb.submitCount() == 2 })
+	env.fb.complete(ocID, env.fb.submittedCopy()[1].MessageID, "Old chat answer", nil)
+	waitFor(t, 2*time.Second, "old chat done", func() bool { return env.queueState(chatView.QueueItems[0].ID).State == "done" })
+
+	refDir := t.TempDir()
+	if err := env.mgr.SetRepos(env.ctx, oldID, []store.Repo{{Path: refDir, Alias: "ref"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.st.SetAgentSettings(oldID, "fake", "model-a", "high"); err != nil {
+		t.Fatal(err)
+	}
+
+	fresh, err := env.mgr.ClearSession(env.ctx, oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.ID == oldID || fresh.OpenCodeSessionID != "" || !fresh.ArchivedAt.IsZero() {
+		t.Fatalf("fresh session = %+v", fresh)
+	}
+	oldRec, _ := env.st.GetSession(oldID)
+	if oldRec.ArchivedAt.IsZero() || oldRec.OpenCodeSessionID != ocID {
+		t.Fatalf("old session after clear = %+v", oldRec)
+	}
+	if repos, _ := env.st.ListRepos(fresh.ID); len(repos) != 1 || repos[0].Alias != "ref" {
+		t.Errorf("fresh repos = %+v", repos)
+	}
+	if settings, err := env.st.GetAgentSettings(fresh.ID); err != nil || settings.ModelID != "model-a" || settings.Variant != "high" {
+		t.Errorf("fresh settings = %+v %v", settings, err)
+	}
+	if revs, _ := env.mgr.ListRevisions(env.ctx, fresh.ID); len(revs) != 1 {
+		t.Errorf("fresh revisions = %+v", revs)
+	}
+	if threads, _ := env.mgr.ListThreads(env.ctx, fresh.ID); len(threads) != 0 {
+		t.Errorf("fresh threads = %+v", threads)
+	}
+	if chat, _ := env.mgr.ChatThread(env.ctx, fresh.ID); len(chat.Messages) != 0 {
+		t.Errorf("fresh chat = %+v", chat)
+	}
+	history, err := env.mgr.SessionHistory(env.ctx, oldID)
+	if err != nil || len(history) != 2 || !history[0].Active || history[0].ID != fresh.ID || history[0].CommentCount != 0 {
+		t.Fatalf("history after clear = %+v %v", history, err)
+	}
+	if history[1].Active || history[1].CommentCount != 1 || history[1].ChatCount != 2 {
+		t.Errorf("old history entry = %+v", history[1])
+	}
+	oldChat, err := env.mgr.ChatThread(env.ctx, oldID)
+	if err != nil || len(oldChat.Messages) != 2 {
+		t.Errorf("old chat after clear = %+v %v", oldChat, err)
+	}
+	if _, err := env.mgr.CreateChatMessage(env.ctx, oldID, "Should fail"); !errors.Is(err, ErrArchived) {
+		t.Errorf("chat on archived session err = %v, want ErrArchived", err)
+	}
+
+	// Fresh session starts with a new OpenCode session and inherited model/effort.
+	freshComment, err := env.mgr.CreateComment(env.ctx, fresh.ID, env.selection(t, content, "Second passage"), "Fresh question")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "fresh comment submit", func() bool { return env.fb.submitCount() == 3 })
+	freshSub := env.fb.submittedCopy()[2]
+	if freshSub.OCSessionID == ocID || freshSub.OCSessionID == "" {
+		t.Fatalf("fresh OpenCode session = %q, old = %q", freshSub.OCSessionID, ocID)
+	}
+	if sel, ok := env.fb.currentSelection(freshSub.OCSessionID); !ok || sel.ModelID != "model-a" || sel.Variant != "high" {
+		t.Errorf("fresh model selection = %+v (ok=%v)", sel, ok)
+	}
+	env.fb.complete(freshSub.OCSessionID, freshSub.MessageID, "Fresh answer", nil)
+	waitFor(t, 2*time.Second, "fresh comment done", func() bool { return env.queueState(freshComment.QueueItems[0].ID).State == "done" })
+
+	// External edit before reactivation is synced into the resumed old session.
+	edited := content + "\nExtra line after clear.\n"
+	if err := os.WriteFile(env.docPath, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	activated, err := env.mgr.ActivateSession(env.ctx, oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if activated.ID != oldID || !activated.ArchivedAt.IsZero() {
+		t.Fatalf("activated = %+v", activated)
+	}
+	freshRec, _ := env.st.GetSession(fresh.ID)
+	if freshRec.ArchivedAt.IsZero() {
+		t.Error("fresh session was not archived on activation")
+	}
+	oldRevs, _ := env.mgr.ListRevisions(env.ctx, oldID)
+	if len(oldRevs) < 2 || oldRevs[0].ContentHash != fileHash([]byte(edited)) {
+		t.Errorf("old revisions after activation = %+v", oldRevs)
+	}
+	history, _ = env.mgr.SessionHistory(env.ctx, oldID)
+	if len(history) != 2 || history[0].Active || !history[1].Active || history[1].ID != oldID {
+		t.Errorf("history after activate = %+v", history)
+	}
+
+	// Subsequent comments resume the old OpenCode session.
+	reply, err := env.mgr.Reply(env.ctx, th.ID, "Back again", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "resumed submit", func() bool { return env.fb.submitCount() == 4 })
+	if got := env.fb.submittedCopy()[3].OCSessionID; got != ocID {
+		t.Errorf("resumed OpenCode session = %q, want %q", got, ocID)
+	}
+	env.fb.complete(ocID, env.fb.submittedCopy()[3].MessageID, "Resumed answer", nil)
+	waitFor(t, 2*time.Second, "resumed done", func() bool {
+		return env.queueState(reply.QueueItems[1].ID).State == "done"
+	})
+
+	// Restart reopens the last active session without its OpenCode history.
+	env.Close()
+	env2 := startEnvAt(t, env.dataDir, env.repoDir, env.docPath, newFakeBackend())
+	reopened, err := env2.mgr.OpenSession(env2.ctx, env.docPath, env.repoDir, nil)
+	if err != nil || reopened.ID != oldID {
+		t.Fatalf("reopened = %+v %v", reopened, err)
+	}
+}
+
+func TestClearAndActivateBlockedWhileBusy(t *testing.T) {
+	content := "# Doc\n\nBusy passage here.\n"
+	env := newEnv(t, content)
+	oldID := env.sess.ID
+	fresh, err := env.mgr.ClearSession(env.ctx, oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	th, err := env.mgr.CreateComment(env.ctx, fresh.ID, env.selection(t, content, "Busy passage"), "Busy now")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "busy submit", func() bool { return env.fb.submitCount() == 1 })
+	if _, err := env.mgr.ClearSession(env.ctx, fresh.ID); !errors.Is(err, ErrBusy) {
+		t.Errorf("clear while busy err = %v, want ErrBusy", err)
+	}
+	if _, err := env.mgr.ActivateSession(env.ctx, oldID); !errors.Is(err, ErrBusy) {
+		t.Errorf("activate while busy err = %v, want ErrBusy", err)
+	}
+	env.fb.complete(env.fb.submittedCopy()[0].OCSessionID, env.fb.submittedCopy()[0].MessageID, "Done", nil)
+	waitFor(t, 2*time.Second, "busy done", func() bool { return env.queueState(th.QueueItems[0].ID).State == "done" })
+
+	activated, err := env.mgr.ActivateSession(env.ctx, oldID)
+	if err != nil || activated.ID != oldID {
+		t.Fatalf("activate = %+v %v", activated, err)
+	}
+	env.fb.compactDelay = 120 * time.Millisecond
+	if _, err := env.mgr.CompactSession(env.ctx, oldID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.mgr.ClearSession(env.ctx, oldID); !errors.Is(err, ErrBusy) {
+		t.Errorf("clear while compacting err = %v, want ErrBusy", err)
+	}
+	waitFor(t, 2*time.Second, "compaction done", func() bool {
+		v, err := env.mgr.AgentState(env.ctx, oldID)
+		return err == nil && !v.Compacting
+	})
+	if _, err := env.mgr.ClearSession(env.ctx, oldID); err != nil {
+		t.Fatalf("clear after compaction: %v", err)
 	}
 }

@@ -37,8 +37,17 @@ type Session struct {
 	DocumentPath      string    `json:"documentPath"`
 	PrimaryRoot       string    `json:"primaryRoot"`
 	OpenCodeSessionID string    `json:"opencodeSessionId,omitempty"`
+	ArchivedAt        time.Time `json:"archivedAt,omitempty"`
 	CreatedAt         time.Time `json:"createdAt"`
 	UpdatedAt         time.Time `json:"updatedAt"`
+}
+
+// SessionSummary is a history-list entry for a document's session.
+type SessionSummary struct {
+	Session
+	Active       bool `json:"active"`
+	CommentCount int  `json:"commentCount"`
+	ChatCount    int  `json:"chatCount"`
 }
 
 // Repo is a reference repository attached to a session.
@@ -48,10 +57,18 @@ type Repo struct {
 	Alias     string `json:"alias"`
 }
 
-// Thread groups a conversation about one anchor.
+// CommentDraft is an unsent comment draft anchored to a source byte range.
+type CommentDraft struct {
+	Start int    `json:"start"`
+	End   int    `json:"end"`
+	Text  string `json:"text"`
+}
+
+// Thread groups a conversation about one anchor, or the session's chat.
 type Thread struct {
 	ID                   string    `json:"id"`
 	SessionID            string    `json:"sessionId"`
+	Kind                 string    `json:"kind"`
 	Status               string    `json:"status"`
 	AnchorJSON           string    `json:"anchor,omitempty"` // raw JSON
 	LastResolvedRevision string    `json:"lastResolvedRevision,omitempty"`
@@ -189,6 +206,11 @@ func (s *Store) migrate() error {
 	)`); err != nil {
 		return err
 	}
+	// Table rebuilds must run with foreign keys disabled so dropping a parent
+	// table does not cascade into its children.
+	if _, err := s.db.Exec(`PRAGMA foreign_keys=OFF`); err != nil {
+		return err
+	}
 	entries, err := migrationFS.ReadDir("migrations")
 	if err != nil {
 		return err
@@ -238,7 +260,18 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
-	return nil
+	if _, err := s.db.Exec(`PRAGMA foreign_keys=ON`); err != nil {
+		return err
+	}
+	rows, err := s.db.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return errors.New("foreign key check failed after migrations")
+	}
+	return rows.Err()
 }
 
 func nowMs() int64 { return time.Now().UnixMilli() }
@@ -327,9 +360,11 @@ func (s *Store) SnapshotCount() (int, error) {
 
 // --- Sessions ---
 
-// GetOrCreateSession returns the existing session for documentPath or creates it.
+const sessionCols = `id, document_path, primary_root, opencode_session_id, archived_at, created_at, updated_at`
+
+// GetOrCreateSession returns the active session for documentPath or creates it.
 func (s *Store) GetOrCreateSession(documentPath, primaryRoot string) (*Session, error) {
-	if existing, err := s.GetSessionByDocument(documentPath); err == nil {
+	if existing, err := s.GetActiveSessionByDocument(documentPath); err == nil {
 		return existing, nil
 	} else if !errors.Is(err, ErrNotFound) {
 		return nil, err
@@ -339,8 +374,8 @@ func (s *Store) GetOrCreateSession(documentPath, primaryRoot string) (*Session, 
 	_, err := s.db.Exec(`INSERT INTO sessions(id, document_path, primary_root, created_at, updated_at) VALUES(?,?,?,?,?)`,
 		id, documentPath, primaryRoot, now, now)
 	if err != nil {
-		// A concurrent insert may have won the unique constraint.
-		if existing, err2 := s.GetSessionByDocument(documentPath); err2 == nil {
+		// A concurrent insert may have won the unique active-session constraint.
+		if existing, err2 := s.GetActiveSessionByDocument(documentPath); err2 == nil {
 			return existing, nil
 		}
 		return nil, err
@@ -350,33 +385,25 @@ func (s *Store) GetOrCreateSession(documentPath, primaryRoot string) (*Session, 
 
 func scanSession(sc interface{ Scan(...any) error }) (*Session, error) {
 	var x Session
-	var created, updated int64
-	if err := sc.Scan(&x.ID, &x.DocumentPath, &x.PrimaryRoot, &x.OpenCodeSessionID, &created, &updated); err != nil {
+	var archived, created, updated int64
+	if err := sc.Scan(&x.ID, &x.DocumentPath, &x.PrimaryRoot, &x.OpenCodeSessionID, &archived, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
+	x.ArchivedAt = fromMs(archived)
 	x.CreatedAt = fromMs(created)
 	x.UpdatedAt = fromMs(updated)
 	return &x, nil
 }
 
-// GetSession loads a session by id.
-func (s *Store) GetSession(id string) (*Session, error) {
-	row := s.db.QueryRow(`SELECT id, document_path, primary_root, opencode_session_id, created_at, updated_at FROM sessions WHERE id=?`, id)
-	return scanSession(row)
+func getSessionQ(q queryer, id string) (*Session, error) {
+	return scanSession(q.QueryRow(`SELECT `+sessionCols+` FROM sessions WHERE id=?`, id))
 }
 
-// GetSessionByDocument loads a session by canonical document path.
-func (s *Store) GetSessionByDocument(path string) (*Session, error) {
-	row := s.db.QueryRow(`SELECT id, document_path, primary_root, opencode_session_id, created_at, updated_at FROM sessions WHERE document_path=?`, path)
-	return scanSession(row)
-}
-
-// ListSessions returns all sessions ordered by creation.
-func (s *Store) ListSessions() ([]Session, error) {
-	rows, err := s.db.Query(`SELECT id, document_path, primary_root, opencode_session_id, created_at, updated_at FROM sessions ORDER BY created_at, id`)
+func listSessionsQ(q queryer, query string, args ...any) ([]Session, error) {
+	rows, err := q.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -390,6 +417,120 @@ func (s *Store) ListSessions() ([]Session, error) {
 		out = append(out, *x)
 	}
 	return out, rows.Err()
+}
+
+// GetSession loads a session by id.
+func (s *Store) GetSession(id string) (*Session, error) {
+	return getSessionQ(s.db, id)
+}
+
+// GetActiveSessionByDocument loads the active session for a canonical document path.
+func (s *Store) GetActiveSessionByDocument(path string) (*Session, error) {
+	row := s.db.QueryRow(`SELECT `+sessionCols+` FROM sessions WHERE document_path=? AND archived_at=0`, path)
+	return scanSession(row)
+}
+
+// ListSessions returns all sessions ordered by creation.
+func (s *Store) ListSessions() ([]Session, error) {
+	return listSessionsQ(s.db, `SELECT `+sessionCols+` FROM sessions ORDER BY created_at, id`)
+}
+
+// ListActiveSessions returns non-archived sessions ordered by creation.
+func (s *Store) ListActiveSessions() ([]Session, error) {
+	return listSessionsQ(s.db, `SELECT `+sessionCols+` FROM sessions WHERE archived_at=0 ORDER BY created_at, id`)
+}
+
+// ListSessionsByDocument returns all sessions for a document, newest first.
+func (s *Store) ListSessionsByDocument(path string) ([]Session, error) {
+	return listSessionsQ(s.db, `SELECT `+sessionCols+` FROM sessions WHERE document_path=? ORDER BY created_at DESC, id DESC`, path)
+}
+
+// ListSessionSummariesByDocument returns history-list entries for a document.
+func (s *Store) ListSessionSummariesByDocument(path string) ([]SessionSummary, error) {
+	sessions, err := s.ListSessionsByDocument(path)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SessionSummary, 0, len(sessions))
+	for _, sess := range sessions {
+		var comments, chat int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM threads WHERE session_id=? AND kind='comment'`, sess.ID).Scan(&comments); err != nil {
+			return nil, err
+		}
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages m JOIN threads t ON m.thread_id=t.id WHERE t.session_id=? AND t.kind='chat'`, sess.ID).Scan(&chat); err != nil {
+			return nil, err
+		}
+		out = append(out, SessionSummary{Session: sess, Active: sess.ArchivedAt.IsZero(), CommentCount: comments, ChatCount: chat})
+	}
+	return out, nil
+}
+
+// ArchiveAndCreateSession archives the active session and creates a fresh one
+// for the same document, carrying over references and model settings.
+func (s *Store) ArchiveAndCreateSession(oldSessionID string) (*Session, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	old, err := getSessionQ(tx, oldSessionID)
+	if err != nil {
+		return nil, err
+	}
+	if !old.ArchivedAt.IsZero() {
+		return nil, ErrInvalidState
+	}
+	now := nowMs()
+	res, err := tx.Exec(`UPDATE sessions SET archived_at=?, updated_at=? WHERE id=? AND archived_at=0`, now, now, oldSessionID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrInvalidState
+	}
+	newID := NewID("ses_")
+	if _, err := tx.Exec(`INSERT INTO sessions(id, document_path, primary_root, opencode_session_id, archived_at, created_at, updated_at) VALUES(?,?,?,'',0,?,?)`,
+		newID, old.DocumentPath, old.PrimaryRoot, now, now); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`INSERT INTO repos(session_id, path, alias) SELECT ?, path, alias FROM repos WHERE session_id=?`, newID, oldSessionID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`INSERT INTO session_agent_settings(session_id, provider_id, model_id, variant, updated_at) SELECT ?, provider_id, model_id, variant, ? FROM session_agent_settings WHERE session_id=?`,
+		newID, now, oldSessionID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetSession(newID)
+}
+
+// ActivateSession makes sessionID the active session for its document.
+func (s *Store) ActivateSession(sessionID string) (*Session, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	target, err := getSessionQ(tx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if target.ArchivedAt.IsZero() {
+		return target, nil
+	}
+	now := nowMs()
+	if _, err := tx.Exec(`UPDATE sessions SET archived_at=?, updated_at=? WHERE document_path=? AND archived_at=0`, now, now, target.DocumentPath); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE sessions SET archived_at=0, updated_at=? WHERE id=?`, now, sessionID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetSession(sessionID)
 }
 
 // SetOpenCodeSessionID stores the OpenCode session id for a session.
@@ -485,6 +626,40 @@ func (s *Store) ListRepos(sessionID string) ([]Repo, error) {
 	return out, rows.Err()
 }
 
+// ListCommentDrafts returns a session's saved comment drafts in source order.
+func (s *Store) ListCommentDrafts(sessionID string) ([]CommentDraft, error) {
+	rows, err := s.db.Query(`SELECT start_offset, end_offset, text FROM comment_drafts WHERE session_id=? ORDER BY start_offset, end_offset`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]CommentDraft, 0)
+	for rows.Next() {
+		var d CommentDraft
+		if err := rows.Scan(&d.Start, &d.End, &d.Text); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// SaveCommentDraft inserts or updates a draft for a session and source range.
+func (s *Store) SaveCommentDraft(sessionID string, start, end int, text string) error {
+	now := nowMs()
+	_, err := s.db.Exec(`INSERT INTO comment_drafts(session_id, start_offset, end_offset, text, created_at, updated_at)
+		VALUES(?,?,?,?,?,?)
+		ON CONFLICT(session_id, start_offset, end_offset) DO UPDATE SET text=excluded.text, updated_at=excluded.updated_at`,
+		sessionID, start, end, text, now, now)
+	return err
+}
+
+// DeleteCommentDraft removes a draft for a session and source range.
+func (s *Store) DeleteCommentDraft(sessionID string, start, end int) error {
+	_, err := s.db.Exec(`DELETE FROM comment_drafts WHERE session_id=? AND start_offset=? AND end_offset=?`, sessionID, start, end)
+	return err
+}
+
 // ReposForSessions? not needed.
 
 // ReplaceRepos returns current repos and updates them.
@@ -497,7 +672,7 @@ func (s *Store) ReplaceRepos(sessionID string, repos []Repo) error {
 func scanThread(sc interface{ Scan(...any) error }) (*Thread, error) {
 	var t Thread
 	var created, updated int64
-	if err := sc.Scan(&t.ID, &t.SessionID, &t.Status, &t.AnchorJSON, &t.LastResolvedRevision, &created, &updated); err != nil {
+	if err := sc.Scan(&t.ID, &t.SessionID, &t.Kind, &t.Status, &t.AnchorJSON, &t.LastResolvedRevision, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -508,9 +683,14 @@ func scanThread(sc interface{ Scan(...any) error }) (*Thread, error) {
 	return &t, nil
 }
 
+const threadCols = `id, session_id, kind, status, anchor_json, last_resolved_revision, created_at, updated_at`
+
 func getThreadQ(q queryer, id string) (*Thread, error) {
-	row := q.QueryRow(`SELECT id, session_id, status, anchor_json, last_resolved_revision, created_at, updated_at FROM threads WHERE id=?`, id)
-	return scanThread(row)
+	return scanThread(q.QueryRow(`SELECT `+threadCols+` FROM threads WHERE id=?`, id))
+}
+
+func getChatThreadQ(q queryer, sessionID string) (*Thread, error) {
+	return scanThread(q.QueryRow(`SELECT `+threadCols+` FROM threads WHERE session_id=? AND kind='chat'`, sessionID))
 }
 
 type queryer interface {
@@ -522,9 +702,14 @@ type queryer interface {
 // GetThread loads a thread.
 func (s *Store) GetThread(id string) (*Thread, error) { return getThreadQ(s.db, id) }
 
-// ListThreads lists a session's threads in creation order.
+// GetChatThread loads the session's chat thread.
+func (s *Store) GetChatThread(sessionID string) (*Thread, error) {
+	return getChatThreadQ(s.db, sessionID)
+}
+
+// ListThreads lists a session's comment threads in creation order.
 func (s *Store) ListThreads(sessionID string) ([]Thread, error) {
-	rows, err := s.db.Query(`SELECT id, session_id, status, anchor_json, last_resolved_revision, created_at, updated_at FROM threads WHERE session_id=? ORDER BY created_at, id`, sessionID)
+	rows, err := s.db.Query(`SELECT `+threadCols+` FROM threads WHERE session_id=? AND kind='comment' ORDER BY created_at, id`, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -716,6 +901,52 @@ func (s *Store) CreateComment(sessionID, anchorJSON, comment, revisionID string)
 	}
 	th, err := s.GetThread(threadID)
 	if err != nil {
+		return nil, nil, nil, err
+	}
+	msg, err := s.GetMessage(msgID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	item, err := s.GetQueueItem(itemID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return th, msg, item, nil
+}
+
+// CreateChatMessage atomically ensures the session's chat thread and adds a
+// user message plus a queued item.
+func (s *Store) CreateChatMessage(sessionID, message, revisionID string) (*Thread, *Message, *QueueItem, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer tx.Rollback()
+	now := nowMs()
+	th, err := getChatThreadQ(tx, sessionID)
+	if errors.Is(err, ErrNotFound) {
+		threadID := NewID("thr_")
+		if _, err := tx.Exec(`INSERT INTO threads(id, session_id, kind, status, anchor_json, last_resolved_revision, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+			threadID, sessionID, "chat", "open", "", revisionID, now, now); err != nil {
+			return nil, nil, nil, err
+		}
+		th, err = getThreadQ(tx, threadID)
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	itemID := NewID("qi_")
+	msgID := NewID("msg_")
+	stableID := StableOpenCodeMessageID(itemID)
+	if _, err := tx.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, opencode_message_id, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+		itemID, sessionID, th.ID, message, "queued", revisionID, stableID, now, now); err != nil {
+		return nil, nil, nil, err
+	}
+	if _, err := tx.Exec(`INSERT INTO messages(id, thread_id, author, body, queue_item_id, created_at) VALUES(?,?,?,?,?,?)`,
+		msgID, th.ID, "user", message, itemID, now); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, nil, nil, err
 	}
 	msg, err := s.GetMessage(msgID)

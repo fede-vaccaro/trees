@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -186,7 +187,7 @@ func statusForErr(err error) int {
 		return http.StatusConflict
 	case errors.Is(err, session.ErrEmptyComment), errors.Is(err, session.ErrInvalidSelection), errors.Is(err, session.ErrInvalidModel):
 		return http.StatusBadRequest
-	case errors.Is(err, session.ErrNeedsPermission):
+	case errors.Is(err, session.ErrNeedsPermission), errors.Is(err, session.ErrArchived):
 		return http.StatusConflict
 	case errors.Is(err, session.ErrAgentUnavailable):
 		return http.StatusServiceUnavailable
@@ -204,12 +205,24 @@ func decodeBody(r *http.Request, v any) error {
 	return dec.Decode(v)
 }
 
+func (s *Server) activeSession() (*store.Session, error) {
+	initial, err := s.store.GetSession(s.currentID)
+	if err != nil {
+		return nil, err
+	}
+	active, err := s.store.GetActiveSessionByDocument(initial.DocumentPath)
+	if errors.Is(err, store.ErrNotFound) {
+		return initial, nil
+	}
+	return active, err
+}
+
 func (s *Server) handleCurrentSession(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	sess, err := s.store.GetSession(s.currentID)
+	sess, err := s.activeSession()
 	if err != nil {
 		writeError(w, statusForErr(err), err.Error())
 		return
@@ -278,6 +291,37 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		refs, _ := s.store.ListRepos(sessionID)
+		writeJSON(w, http.StatusOK, map[string]any{"session": sess, "references": refs})
+	case len(parts) == 2 && parts[1] == "history" && r.Method == http.MethodGet:
+		list, err := s.mgr.SessionHistory(r.Context(), sessionID)
+		if err != nil {
+			writeError(w, statusForErr(err), err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
+	case len(parts) == 2 && parts[1] == "clear" && r.Method == http.MethodPost:
+		if !s.authorized(r) {
+			writeError(w, http.StatusUnauthorized, "missing or invalid token")
+			return
+		}
+		sess, err := s.mgr.ClearSession(r.Context(), sessionID)
+		if err != nil {
+			writeError(w, statusForErr(err), err.Error())
+			return
+		}
+		refs, _ := s.store.ListRepos(sess.ID)
+		writeJSON(w, http.StatusOK, map[string]any{"session": sess, "references": refs})
+	case len(parts) == 2 && parts[1] == "activate" && r.Method == http.MethodPost:
+		if !s.authorized(r) {
+			writeError(w, http.StatusUnauthorized, "missing or invalid token")
+			return
+		}
+		sess, err := s.mgr.ActivateSession(r.Context(), sessionID)
+		if err != nil {
+			writeError(w, statusForErr(err), err.Error())
+			return
+		}
+		refs, _ := s.store.ListRepos(sess.ID)
 		writeJSON(w, http.StatusOK, map[string]any{"session": sess, "references": refs})
 	case len(parts) == 2 && parts[1] == "document" && r.Method == http.MethodGet:
 		view, err := s.mgr.ViewDocument(r.Context(), sessionID)
@@ -353,6 +397,37 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	case len(parts) == 2 && parts[1] == "chat":
+		if r.Method == http.MethodGet {
+			view, err := s.mgr.ChatThread(r.Context(), sessionID)
+			if err != nil {
+				writeError(w, statusForErr(err), err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, view)
+			return
+		}
+		if r.Method == http.MethodPost {
+			if !s.authorized(r) {
+				writeError(w, http.StatusUnauthorized, "missing or invalid token")
+				return
+			}
+			var req struct {
+				Message string `json:"message"`
+			}
+			if err := decodeBody(r, &req); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			view, err := s.mgr.CreateChatMessage(r.Context(), sessionID, req.Message)
+			if err != nil {
+				writeError(w, statusForErr(err), err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, view)
+			return
+		}
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	case len(parts) == 2 && parts[1] == "queue-items" && r.Method == http.MethodGet:
 		items, err := s.mgr.QueueItemViews(r.Context(), sessionID)
 		if err != nil {
@@ -360,6 +435,67 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"queueItems": items})
+	case len(parts) == 2 && parts[1] == "drafts":
+		switch r.Method {
+		case http.MethodGet:
+			drafts, err := s.mgr.ListCommentDrafts(r.Context(), sessionID)
+			if err != nil {
+				writeError(w, statusForErr(err), err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"drafts": drafts})
+		case http.MethodPut:
+			if !s.authorized(r) {
+				writeError(w, http.StatusUnauthorized, "missing or invalid token")
+				return
+			}
+			var req struct {
+				Start int    `json:"start"`
+				End   int    `json:"end"`
+				Text  string `json:"text"`
+			}
+			if err := decodeBody(r, &req); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if err := s.mgr.SaveCommentDraft(r.Context(), sessionID, session.Selection{Start: req.Start, End: req.End}, req.Text); err != nil {
+				writeError(w, statusForErr(err), err.Error())
+				return
+			}
+			drafts, err := s.mgr.ListCommentDrafts(r.Context(), sessionID)
+			if err != nil {
+				writeError(w, statusForErr(err), err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"drafts": drafts})
+		case http.MethodDelete:
+			if !s.authorized(r) {
+				writeError(w, http.StatusUnauthorized, "missing or invalid token")
+				return
+			}
+			start, err := strconv.Atoi(r.URL.Query().Get("start"))
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid start")
+				return
+			}
+			end, err := strconv.Atoi(r.URL.Query().Get("end"))
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid end")
+				return
+			}
+			if err := s.mgr.DeleteCommentDraft(r.Context(), sessionID, session.Selection{Start: start, End: end}); err != nil {
+				writeError(w, statusForErr(err), err.Error())
+				return
+			}
+			drafts, err := s.mgr.ListCommentDrafts(r.Context(), sessionID)
+			if err != nil {
+				writeError(w, statusForErr(err), err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"drafts": drafts})
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
 	case len(parts) == 2 && parts[1] == "repos" && (r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodPost):
 		if !s.authorized(r) {
 			writeError(w, http.StatusUnauthorized, "missing or invalid token")

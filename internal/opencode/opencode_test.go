@@ -119,8 +119,9 @@ type fakeServer struct {
 
 	models        []ModelInfo
 	defaultModel  *ModelInfo
-	contextUsage  ContextUsage
-	activeIDs     []string
+	contextUsage    ContextUsage
+	contextMessages []Message
+	activeIDs       []string
 	modelLocation string
 	lastModelRef  *ModelRef
 	compactCalls  int
@@ -164,6 +165,11 @@ func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"data": f.defaultModel})
 		return
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/experimental/session/") && strings.HasSuffix(path, "/context/usage"):
+		if f.contextUsage.SessionID == "" {
+			w.WriteHeader(404)
+			fmt.Fprint(w, `{"message":"not found"}`)
+			return
+		}
 		json.NewEncoder(w).Encode(map[string]any{"data": f.contextUsage})
 		return
 	case r.Method == http.MethodPost && path == "/api/session":
@@ -319,6 +325,10 @@ func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": "msg_comp", "sessionID": sessionID, "type": "compaction"}})
 		return
 	case r.Method == http.MethodGet && len(parts) == 2 && parts[1] == "context":
+		if f.contextMessages != nil {
+			json.NewEncoder(w).Encode(map[string]any{"data": f.contextMessages})
+			return
+		}
 		data := make([]map[string]any, 0, len(f.activeIDs))
 		for _, id := range f.activeIDs {
 			data = append(data, map[string]any{"id": id, "type": "user"})
@@ -432,6 +442,36 @@ func TestClientAPI(t *testing.T) {
 	ids, err := c.AgentIDs(ctx)
 	if err != nil || len(ids) != 1 || ids[0] != "trees" {
 		t.Errorf("agent ids = %v %v", ids, err)
+	}
+}
+
+func TestContextUsageFallbackFromActiveContext(t *testing.T) {
+	f := newFakeServer(t)
+	f.models = []ModelInfo{{ID: "vllm/mimir", ModelID: "vllm/mimir", ProviderID: "cubbit", Limit: ModelLimit{Context: 917504}}}
+	sess := SessionInfo{ID: "ses_ctx", Model: &ModelRef{ID: "vllm/mimir", ProviderID: "cubbit", Variant: "high"}}
+	sess.Location.Directory = "/repo"
+	f.sessions["ses_ctx"] = sess
+	var tokens TokenUsage
+	tokens.Input = 100
+	tokens.Output = 20
+	tokens.Reasoning = 5
+	tokens.Cache.Read = 1000
+	tokens.Cache.Write = 10
+	f.contextMessages = []Message{
+		{ID: "msg_u", Type: "user", Text: "hello"},
+		{ID: "msg_a", Type: "assistant", Tokens: &tokens},
+		{ID: "msg_c", Type: "compaction.completed"},
+	}
+	c := NewClient(f.srv.URL, f.password)
+	usage, err := c.ContextUsage(context.Background(), "ses_ctx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.EstimatedTotal != 1135 || usage.Window.Measured != 1135 || usage.Window.Limit != 917504 || usage.Window.LastOutput != 20 || usage.Window.LastReasoning != 5 || !usage.Compacted || usage.CompactionCount != 1 || usage.Window.Model == nil || usage.Window.Model.Variant != "high" {
+		t.Fatalf("fallback usage = %+v", usage)
+	}
+	if f.modelLocation != "/repo" {
+		t.Errorf("model location query = %q", f.modelLocation)
 	}
 }
 

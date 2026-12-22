@@ -37,6 +37,30 @@ var Api = class {
   async getThreads() {
     return request("GET", `/api/sessions/${encodeURIComponent(this.sessionId)}/threads`);
   }
+  async getChat() {
+    return request("GET", `/api/sessions/${encodeURIComponent(this.sessionId)}/chat`);
+  }
+  async getDrafts() {
+    return request("GET", `/api/sessions/${encodeURIComponent(this.sessionId)}/drafts`);
+  }
+  async saveDraft(start, end, text) {
+    return request("PUT", `/api/sessions/${encodeURIComponent(this.sessionId)}/drafts`, { start, end, text });
+  }
+  async deleteDraft(start, end) {
+    return request("DELETE", `/api/sessions/${encodeURIComponent(this.sessionId)}/drafts?start=${start}&end=${end}`);
+  }
+  async sendChatMessage(message) {
+    return request("POST", `/api/sessions/${encodeURIComponent(this.sessionId)}/chat`, { message });
+  }
+  async getHistory() {
+    return request("GET", `/api/sessions/${encodeURIComponent(this.sessionId)}/history`);
+  }
+  async clearSession() {
+    return request("POST", `/api/sessions/${encodeURIComponent(this.sessionId)}/clear`, {});
+  }
+  async activateSession(sessionId) {
+    return request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/activate`, {});
+  }
   async createComment(start, end, comment) {
     return request("POST", `/api/sessions/${encodeURIComponent(this.sessionId)}/threads`, { start, end, comment });
   }
@@ -317,8 +341,18 @@ var highlightStyle;
 var toastEl;
 var tooltip;
 var rail;
+var resizer;
 var agentPanel;
 var agentControlBusy = false;
+var chatSending = false;
+var sessionControlBusy = false;
+var railWidth = 0;
+var selectionCheckTimer = null;
+var RAIL_WIDTH_KEY = "trees-rail-width";
+var RAIL_MIN_WIDTH = 280;
+var RAIL_MIN_DOC_WIDTH = 360;
+var COMMENT_DRAFTS_KEY = "trees-comment-drafts";
+var DRAFT_COLOR = "#d97706";
 function $(id) {
   const el2 = document.getElementById(id);
   if (!el2) throw new Error(`missing element #${id}`);
@@ -375,6 +409,7 @@ async function boot() {
   toastEl = $("toast");
   tooltip = $("highlight-tooltip");
   rail = $("rail");
+  resizer = $("rail-resizer");
   agentPanel = $("agent-panel");
   const resp = await fetch("/api/session", { credentials: "same-origin" });
   if (!resp.ok) throw new Error("could not load session");
@@ -382,8 +417,12 @@ async function boot() {
   state = {
     api: new Api(payload.session.id),
     session: payload.session,
+    sessions: [],
     doc: null,
     threads: [],
+    chat: null,
+    drafts: [],
+    railTab: "comments",
     revisions: [],
     activeThreadId: null,
     hoverThreadId: null,
@@ -393,6 +432,7 @@ async function boot() {
     theme: "light",
     reattachThreadId: null,
     lastSelection: null,
+    draftSelection: null,
     selectedRevisionId: "",
     leafSpans: /* @__PURE__ */ new Map(),
     refreshTimer: null,
@@ -402,9 +442,11 @@ async function boot() {
     agentFollowupTimer: null
   };
   applyTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light", false);
+  restoreRailWidth();
   setRailCollapsed(false);
   $("doc-path").textContent = state.session.documentPath;
   setupListeners();
+  await migrateLocalCommentDrafts();
   await refreshAll(true);
   await refreshAgent();
   connectEvents();
@@ -447,11 +489,21 @@ function scheduleRefresh() {
   }, 30);
 }
 async function refreshAll(initial) {
-  const [doc, threadsResp, revsResp] = await Promise.all([
-    state.api.getDocument(),
-    state.api.getThreads(),
-    state.api.getRevisions()
+  const api = state.api;
+  const [doc, threadsResp, chatView, revsResp, historyResp, draftsResp] = await Promise.all([
+    api.getDocument(),
+    api.getThreads(),
+    api.getChat(),
+    api.getRevisions(),
+    api.getHistory(),
+    api.getDrafts()
   ]);
+  if (api !== state.api) return;
+  state.sessions = historyResp.sessions;
+  renderSessionBar();
+  const prevTimelineCount = (state.chat ? state.chat.messages.length : 0) + state.threads.reduce((n, th) => n + th.messages.length, 0);
+  const timelineCount = chatView.messages.length + threadsResp.threads.reduce((n, th) => n + th.messages.length, 0);
+  state.chat = chatView;
   const docChanged = !state.doc || state.doc.contentHash !== doc.contentHash;
   const prevLatest = state.revisions.length ? state.revisions[0].id : "";
   const prevStatus = new Map(state.threads.map((t) => [t.id, t.status]));
@@ -459,6 +511,24 @@ async function refreshAll(initial) {
   state.doc = doc;
   state.threads = threadsResp.threads;
   state.revisions = revsResp.revisions;
+  const preserveDraftKeys = /* @__PURE__ */ new Set();
+  const preservedDrafts = /* @__PURE__ */ new Map();
+  if (pendingDraftSave && pendingDraftSave.sessionID === state.session.id) {
+    const key = localDraftKey(pendingDraftSave.start, pendingDraftSave.end);
+    preserveDraftKeys.add(key);
+    if (pendingDraftSave.text.trim()) {
+      preservedDrafts.set(key, { start: pendingDraftSave.start, end: pendingDraftSave.end, text: pendingDraftSave.text });
+    }
+  }
+  if (state.draftSelection) {
+    const key = localDraftKey(state.draftSelection.start, state.draftSelection.end);
+    preserveDraftKeys.add(key);
+    const local = state.drafts.find((d) => d.start === state.draftSelection.start && d.end === state.draftSelection.end);
+    if (local) preservedDrafts.set(key, local);
+  }
+  state.drafts = draftsResp.drafts.filter((d) => !preserveDraftKeys.has(localDraftKey(d.start, d.end)));
+  for (const draft of preservedDrafts.values()) state.drafts.push(draft);
+  state.drafts.sort((a, b) => a.start - b.start || a.end - b.end);
   for (const th of state.threads) {
     const prev = prevStatus.get(th.id);
     if (prev === "open" && th.status === "resolved") {
@@ -485,6 +555,7 @@ async function refreshAll(initial) {
   renderOutline();
   renderRevisionControl();
   renderThreads();
+  renderChat(timelineCount > prevTimelineCount);
   updateHighlights();
 }
 function renderDocument() {
@@ -621,6 +692,288 @@ function renderThreads() {
     container.appendChild(renderThreadCard(th));
   }
 }
+function fmtSessionDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function sessionCounts(s) {
+  return `${s.commentCount} comment${s.commentCount === 1 ? "" : "s"} \xB7 ${s.chatCount} chat`;
+}
+function renderSessionBar() {
+  const sel = $("session-select");
+  const clearBtn = $("clear-session-btn");
+  sel.innerHTML = "";
+  const current = state.sessions.find((s) => s.active);
+  const past = state.sessions.filter((s) => !s.active);
+  if (current) {
+    const opt = document.createElement("option");
+    opt.value = current.id;
+    opt.textContent = `Current \xB7 ${fmtSessionDate(current.createdAt)} \xB7 ${sessionCounts(current)}`;
+    sel.appendChild(opt);
+  } else {
+    const opt = document.createElement("option");
+    opt.value = state.session.id;
+    opt.textContent = `Current \xB7 ${fmtSessionDate(state.session.createdAt)}`;
+    sel.appendChild(opt);
+  }
+  if (past.length > 0) {
+    const group = document.createElement("optgroup");
+    group.label = "Past sessions";
+    for (const s of past) {
+      const opt = document.createElement("option");
+      opt.value = s.id;
+      opt.textContent = `${fmtSessionDate(s.createdAt)} \xB7 ${sessionCounts(s)}`;
+      group.appendChild(opt);
+    }
+    sel.appendChild(group);
+  }
+  sel.value = state.session.id;
+  sel.disabled = sessionControlBusy || past.length === 0;
+  clearBtn.disabled = sessionControlBusy;
+  sel.title = current ? `Session created ${fmtTime(current.createdAt)}` : "";
+}
+function openConfirmModal(title, message, confirmLabel, onConfirm) {
+  modalTitle.textContent = title;
+  modalBody.innerHTML = "";
+  modalBody.appendChild(el("div", "agent-panel-note", message));
+  const actions = el("div", "modal-actions");
+  const cancel = el("button", "btn", "Cancel");
+  cancel.type = "button";
+  cancel.onclick = () => closeModal();
+  const confirm = el("button", "btn primary", confirmLabel);
+  confirm.type = "button";
+  confirm.onclick = () => {
+    closeModal();
+    onConfirm();
+  };
+  actions.appendChild(cancel);
+  actions.appendChild(confirm);
+  modalBody.appendChild(actions);
+  modal.hidden = false;
+  confirm.focus();
+}
+function resetSessionState(sess) {
+  state.session = sess;
+  state.api = new Api(sess.id);
+  state.sessions = [];
+  state.doc = null;
+  state.threads = [];
+  state.chat = null;
+  state.drafts = [];
+  state.revisions = [];
+  state.activeThreadId = null;
+  state.hoverThreadId = null;
+  state.closedThreads = /* @__PURE__ */ new Set();
+  state.openedResolved = /* @__PURE__ */ new Set();
+  state.reattachThreadId = null;
+  state.lastSelection = null;
+  state.selectedRevisionId = "";
+  state.agent = null;
+  state.pendingAgentRefresh = false;
+  if (state.agentFollowupTimer !== null) {
+    window.clearTimeout(state.agentFollowupTimer);
+    state.agentFollowupTimer = null;
+  }
+  closeModal();
+  hidePopover();
+  hideHighlightHover();
+  setAgentPanelOpen(false);
+  $("doc-path").textContent = sess.documentPath;
+}
+async function applySessionChange(resp) {
+  resetSessionState(resp.session);
+  await refreshAll(true);
+  await refreshAgent();
+}
+async function clearSessionAction() {
+  if (sessionControlBusy) return;
+  openConfirmModal(
+    "Clear session",
+    "Archive this session and start a new one with fresh agent context. The current session stays available under Past sessions.",
+    "Clear session",
+    () => {
+      void (async () => {
+        sessionControlBusy = true;
+        renderSessionBar();
+        try {
+          const resp = await state.api.clearSession();
+          await applySessionChange(resp);
+          toast("Started a new session");
+        } catch (e) {
+          toast(`Clear session failed: ${errorMessage(e)}`);
+        } finally {
+          sessionControlBusy = false;
+          renderSessionBar();
+        }
+      })();
+    }
+  );
+}
+async function activateSessionAction(sessionId) {
+  if (sessionControlBusy || sessionId === state.session.id) {
+    renderSessionBar();
+    return;
+  }
+  sessionControlBusy = true;
+  renderSessionBar();
+  try {
+    const resp = await state.api.activateSession(sessionId);
+    await applySessionChange(resp);
+    toast("Switched session");
+  } catch (e) {
+    toast(`Could not switch session: ${errorMessage(e)}`);
+  } finally {
+    sessionControlBusy = false;
+    renderSessionBar();
+  }
+}
+function renderChatCommentEntry(th, msg) {
+  const entry = el("div", `chat-context-entry ${msg.author}`);
+  entry.style.setProperty("--thread-color", threadColor(th.id));
+  entry.tabIndex = 0;
+  entry.title = "Open comment thread";
+  const label = msg.author === "user" ? "Comment" : "Agent reply";
+  const quote = th.anchor.quote || "Highlighted passage";
+  const meta = el("div", "msg-meta chat-context-meta");
+  meta.textContent = `${label} \xB7 \u201C${quote.length > 70 ? quote.slice(0, 70) + "\u2026" : quote}\u201D`;
+  entry.appendChild(meta);
+  if (msg.body) entry.appendChild(renderMessageBody(msg));
+  if (msg.revisionId) {
+    const rev = state.revisions.find((r) => r.id === msg.revisionId);
+    const edit = el("div", "chat-context-edit");
+    edit.appendChild(document.createTextNode(`Document edit: ${rev?.summary || "Revised the document"}`));
+    const view = el("button", "btn", "View diff");
+    view.type = "button";
+    view.onclick = (ev) => {
+      ev.stopPropagation();
+      void openDiff(msg.revisionId);
+    };
+    edit.appendChild(view);
+    entry.appendChild(edit);
+  }
+  const open = () => setActiveThread(th.id);
+  entry.onclick = (ev) => {
+    if (ev.target.closest("button")) return;
+    open();
+  };
+  entry.onkeydown = (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      open();
+    }
+  };
+  return entry;
+}
+function renderChat(scrollToBottom = false) {
+  const container = $("chat-messages");
+  const chat = state.chat;
+  container.innerHTML = "";
+  const hasComments = state.threads.some((th) => th.messages.length > 0 || th.queueItems.length > 0);
+  if (!chat || chat.messages.length === 0 && chat.queueItems.length === 0 && !hasComments) {
+    container.appendChild(el("div", "empty-rail", "Chat with the agent about this document. It shares context with your comments and their answers."));
+    return;
+  }
+  const entries = [];
+  let order = 0;
+  if (chat) {
+    for (const msg of chat.messages) {
+      entries.push({ type: "chat", at: Date.parse(msg.createdAt) || 0, order: order++, msg });
+    }
+    for (const item of chat.queueItems) {
+      if (item.state !== "done" || item.attention || item.error) {
+        entries.push({ type: "queue", at: Date.parse(item.createdAt) || 0, order: order++, th: chat, item });
+      }
+    }
+  }
+  for (const th of state.threads) {
+    for (const msg of th.messages) {
+      if (msg.author === "agent" && !msg.body && !msg.revisionId) continue;
+      entries.push({ type: "comment", at: Date.parse(msg.createdAt) || 0, order: order++, th, msg });
+    }
+    for (const item of th.queueItems) {
+      if (item.state !== "done" || item.attention || item.error) {
+        entries.push({ type: "queue", at: Date.parse(item.createdAt) || 0, order: order++, th, item });
+      }
+    }
+  }
+  entries.sort((a, b) => a.at - b.at || a.order - b.order);
+  const wrap = el("div", "messages");
+  const renderedEdits = /* @__PURE__ */ new Set();
+  for (const entry of entries) {
+    if (entry.type === "chat") {
+      if (!chat) continue;
+      const msg = entry.msg;
+      if (msg.author === "user") {
+        const m = el("div", "msg user");
+        m.appendChild(el("div", "msg-meta", "You"));
+        m.appendChild(renderMessageBody(msg));
+        wrap.appendChild(m);
+      } else {
+        if (msg.body) {
+          const m = el("div", "msg agent");
+          m.appendChild(el("div", "msg-meta", "Agent"));
+          m.appendChild(renderMessageBody(msg));
+          wrap.appendChild(m);
+        }
+        if (msg.revisionId && !renderedEdits.has(msg.revisionId)) {
+          renderedEdits.add(msg.revisionId);
+          const item = chat.queueItems.find((it) => it.id === msg.queueItemId || it.resultRevisionId === msg.revisionId) || null;
+          wrap.appendChild(renderEditCard(chat, item, msg.revisionId));
+        }
+      }
+    } else if (entry.type === "comment") {
+      wrap.appendChild(renderChatCommentEntry(entry.th, entry.msg));
+    } else {
+      const box = el("div", "chat-context-entry queue");
+      box.style.setProperty("--thread-color", threadColor(entry.th.id));
+      box.appendChild(renderQueueState(entry.th, entry.item));
+      box.onclick = (ev) => {
+        if (ev.target.closest("button, textarea, input, a")) return;
+        setActiveThread(entry.th.id);
+      };
+      wrap.appendChild(box);
+    }
+  }
+  container.appendChild(wrap);
+  if (state.railTab === "chat" && scrollToBottom) container.scrollTop = container.scrollHeight;
+}
+function setRailTab(tab) {
+  state.railTab = tab;
+  $("comments-pane").hidden = tab !== "comments";
+  $("chat-pane").hidden = tab !== "chat";
+  for (const name of ["comments", "chat"]) {
+    const btn = $(`tab-${name}`);
+    const active = name === tab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+  if (tab === "chat") {
+    renderChat(true);
+    const input = $("chat-input");
+    input.focus();
+  }
+}
+async function sendChatMessage() {
+  if (chatSending) return;
+  const input = $("chat-input");
+  const text = input.value.trim();
+  if (!text) return;
+  chatSending = true;
+  const btn = $("chat-send");
+  btn.disabled = true;
+  try {
+    await state.api.sendChatMessage(text);
+    input.value = "";
+    await refreshAll(false);
+  } catch (e) {
+    toast(errorMessage(e));
+  } finally {
+    chatSending = false;
+    btn.disabled = false;
+  }
+}
 function updateThreadToggleButton(btn, closed) {
   const label = closed ? "Open comment" : "Close comment";
   btn.setAttribute("aria-expanded", String(!closed));
@@ -731,33 +1084,51 @@ function renderThreadCard(th) {
   actions.appendChild(resolveBtn);
   body.appendChild(actions);
   const messages = el("div", "messages");
-  const renderedQueue = /* @__PURE__ */ new Set();
+  const entries = [];
+  let order = 0;
   for (const msg of th.messages) {
+    entries.push({ type: "comment", at: Date.parse(msg.createdAt) || 0, order: order++, th, msg });
+  }
+  for (const item of th.queueItems) {
+    if (item.state !== "done" || item.attention || item.error) {
+      entries.push({ type: "queue", at: Date.parse(item.createdAt) || 0, order: order++, th, item });
+    }
+  }
+  entries.sort((a, b) => a.at - b.at || a.order - b.order);
+  const renderedEdits = /* @__PURE__ */ new Set();
+  for (const entry of entries) {
+    if (entry.type === "queue") {
+      messages.appendChild(renderQueueState(entry.th, entry.item));
+      continue;
+    }
+    if (entry.type !== "comment") continue;
+    const msg = entry.msg;
     if (msg.author === "user") {
       const m = el("div", "msg user");
-      const meta = el("div", "msg-meta", "You");
-      m.appendChild(meta);
+      m.appendChild(el("div", "msg-meta", "You"));
       m.appendChild(renderMessageBody(msg));
       messages.appendChild(m);
-    } else {
-      if (msg.body) {
-        const m = el("div", "msg agent");
-        m.appendChild(el("div", "msg-meta", "Agent"));
-        m.appendChild(renderMessageBody(msg));
-        messages.appendChild(m);
-      }
+      continue;
+    }
+    if (msg.body) {
+      const m = el("div", "msg agent");
+      m.appendChild(el("div", "msg-meta", "Agent"));
+      m.appendChild(renderMessageBody(msg));
+      messages.appendChild(m);
+    }
+    if (msg.revisionId && !renderedEdits.has(msg.revisionId)) {
+      renderedEdits.add(msg.revisionId);
+      const item = th.queueItems.find((it) => it.id === msg.queueItemId || it.resultRevisionId === msg.revisionId) || null;
+      messages.appendChild(renderEditCard(th, item, msg.revisionId));
+    }
+  }
+  for (const item of th.queueItems) {
+    if (item.resultRevisionId && !renderedEdits.has(item.resultRevisionId)) {
+      renderedEdits.add(item.resultRevisionId);
+      messages.appendChild(renderEditCard(th, item, item.resultRevisionId));
     }
   }
   body.appendChild(messages);
-  for (const item of th.queueItems) {
-    if (item.state !== "done" || item.attention || item.error || item.resultRevisionId) {
-      body.appendChild(renderQueueState(th, item));
-    }
-    if (item.resultRevisionId && !renderedQueue.has(item.resultRevisionId)) {
-      renderedQueue.add(item.resultRevisionId);
-      body.appendChild(renderEditCard(th, item, item.resultRevisionId));
-    }
-  }
   if (th.status === "open") {
     body.appendChild(renderReplyForm(th));
   }
@@ -918,7 +1289,7 @@ function renderEditCard(th, item, revId) {
     ev.stopPropagation();
     void openDiff(revId);
   };
-  const baseRevId = item.baseRevisionId || rev?.parentId || "";
+  const baseRevId = item?.baseRevisionId || rev?.parentId || "";
   const revert = el("button", "btn", "Revert");
   revert.disabled = !baseRevId;
   revert.title = baseRevId ? `Restore the document to before this change (revision ${shortId(baseRevId)})` : "No earlier revision to restore";
@@ -951,22 +1322,39 @@ function renderReplyForm(th) {
     useSelection = cb.checked;
   };
   attach.onclick = (ev) => ev.stopPropagation();
-  send.onclick = async (ev) => {
-    ev.stopPropagation();
+  let replying = false;
+  const submitReply = async (ev) => {
+    ev?.stopPropagation();
+    if (replying) return;
     const text = ta.value.trim();
     if (!text) return;
     const sel = useSelection && state.lastSelection ? state.lastSelection.selection : void 0;
+    replying = true;
+    send.disabled = true;
     try {
       const updated = await state.api.reply(th.id, text, sel);
+      ta.value = "";
       await refreshAll(false);
       setActiveThread(updated.id);
     } catch (e) {
       toast(errorMessage(e));
+    } finally {
+      replying = false;
+      send.disabled = false;
     }
   };
+  send.onclick = (ev) => void submitReply(ev);
+  ta.addEventListener("keydown", (ev) => {
+    const ke = ev;
+    if (ke.key === "Enter" && !ke.shiftKey && !ke.isComposing) {
+      ev.preventDefault();
+      void submitReply(ev);
+    }
+  });
   row.appendChild(send);
   row.appendChild(attach);
   form.appendChild(row);
+  form.appendChild(el("div", "comment-hint", "Enter sends \xB7 Shift+Enter newline"));
   form.addEventListener("click", (ev) => ev.stopPropagation());
   return form;
 }
@@ -978,6 +1366,7 @@ function setActiveThread(id) {
   if (id) {
     state.closedThreads.delete(id);
     setRailCollapsed(false);
+    setRailTab("comments");
   }
   applyThreadOpenState();
   updateHighlights();
@@ -1000,6 +1389,29 @@ function setRailCollapsed(collapsed) {
   btn.classList.toggle("active", !collapsed);
   btn.setAttribute("aria-expanded", String(!collapsed));
 }
+function railBounds() {
+  const outline = $("outline");
+  const outlineWidth = outline.classList.contains("collapsed") ? 0 : outline.getBoundingClientRect().width;
+  return {
+    min: RAIL_MIN_WIDTH,
+    max: Math.max(RAIL_MIN_WIDTH, Math.floor(window.innerWidth - outlineWidth - RAIL_MIN_DOC_WIDTH))
+  };
+}
+function applyRailWidth(width, persist = false) {
+  const { min, max } = railBounds();
+  const clamped = Math.round(Math.min(max, Math.max(min, width)));
+  rail.style.setProperty("--rail-width", `${clamped}px`);
+  resizer.setAttribute("aria-valuenow", String(clamped));
+  resizer.setAttribute("aria-valuemin", String(min));
+  resizer.setAttribute("aria-valuemax", String(max));
+  if (persist) localStorage.setItem(RAIL_WIDTH_KEY, String(clamped));
+}
+function restoreRailWidth() {
+  const stored = Number(localStorage.getItem(RAIL_WIDTH_KEY));
+  const cssDefault = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--rail-width"));
+  railWidth = stored > 0 ? stored : cssDefault > 0 ? cssDefault : 392;
+  applyRailWidth(railWidth);
+}
 var SUN_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></svg>`;
 var MOON_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z"/></svg>`;
 function applyTheme(theme, persist = true) {
@@ -1018,6 +1430,105 @@ function applyTheme(theme, persist = true) {
     } catch {
     }
   }
+}
+var pendingDraftSave = null;
+var draftSaveTimer = null;
+var draftSaveChain = Promise.resolve();
+function localDraftKey(start, end) {
+  return `${start}:${end}`;
+}
+function loadCommentDraft(start, end) {
+  const draft = state.drafts.find((d) => d.start === start && d.end === end);
+  return draft ? draft.text : "";
+}
+function setLocalCommentDraft(start, end, text) {
+  const idx = state.drafts.findIndex((d) => d.start === start && d.end === end);
+  if (text.trim()) {
+    if (idx >= 0) state.drafts[idx] = { start, end, text };
+    else state.drafts.push({ start, end, text });
+    state.drafts.sort((a, b) => a.start - b.start || a.end - b.end);
+  } else if (idx >= 0) {
+    state.drafts.splice(idx, 1);
+  }
+}
+function enqueueDraftOperation(op) {
+  draftSaveChain = draftSaveChain.then(op, op).catch((e) => {
+    toast(`Draft update failed: ${errorMessage(e)}`);
+  });
+}
+function flushDraftSave() {
+  if (draftSaveTimer !== null) {
+    window.clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+  }
+  const pending = pendingDraftSave;
+  pendingDraftSave = null;
+  if (!pending) return;
+  enqueueDraftOperation(async () => {
+    if (pending.text.trim()) await pending.api.saveDraft(pending.start, pending.end, pending.text);
+    else await pending.api.deleteDraft(pending.start, pending.end);
+  });
+}
+function scheduleDraftSave(api, sessionID, start, end, text) {
+  pendingDraftSave = { api, sessionID, start, end, text };
+  if (draftSaveTimer !== null) window.clearTimeout(draftSaveTimer);
+  draftSaveTimer = window.setTimeout(() => {
+    draftSaveTimer = null;
+    flushDraftSave();
+  }, 250);
+}
+function cancelPendingDraftSave(sessionID, start, end) {
+  if (!pendingDraftSave || pendingDraftSave.sessionID !== sessionID || pendingDraftSave.start !== start || pendingDraftSave.end !== end) return;
+  if (draftSaveTimer !== null) {
+    window.clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+  }
+  pendingDraftSave = null;
+}
+async function migrateLocalCommentDrafts() {
+  let raw = null;
+  try {
+    raw = localStorage.getItem(COMMENT_DRAFTS_KEY);
+  } catch {
+    return;
+  }
+  if (!raw) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== "object") return;
+  const remaining = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (typeof value !== "string" || !value.trim()) continue;
+    const parts = key.split(":");
+    if (parts.length !== 3) {
+      remaining[key] = value;
+      continue;
+    }
+    const start = Number(parts[1]);
+    const end = Number(parts[2]);
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) {
+      remaining[key] = value;
+      continue;
+    }
+    try {
+      await new Api(parts[0]).saveDraft(start, end, value);
+    } catch {
+      remaining[key] = value;
+    }
+  }
+  try {
+    if (Object.keys(remaining).length > 0) localStorage.setItem(COMMENT_DRAFTS_KEY, JSON.stringify(remaining));
+    else localStorage.removeItem(COMMENT_DRAFTS_KEY);
+  } catch {
+  }
+}
+function draftAtSource(src) {
+  if (!state.doc) return null;
+  return state.drafts.find((d) => src >= d.start && src <= d.end) || null;
 }
 function updateHighlights() {
   const anyWindow = window;
@@ -1043,6 +1554,25 @@ function updateHighlights() {
     const thick = active ? 3 : hover ? 2.5 : 2;
     highlightStyle.textContent += `::highlight(${name}) { background-color: ${hexToRgba(color, fillAlpha)}; text-decoration-line: underline; text-decoration-style: solid; text-decoration-color: ${hexToRgba(color, lineAlpha)}; text-decoration-thickness: ${thick}px; text-decoration-skip-ink: none; }
 `;
+  }
+  let savedDraftIndex = 0;
+  for (const draft of state.drafts) {
+    if (state.draftSelection && draft.start === state.draftSelection.start && draft.end === state.draftSelection.end) continue;
+    const ranges = sourceRangeToDomRanges(article, state.doc.map, draft.start, draft.end);
+    if (ranges.length === 0) continue;
+    const name = `trees-draft-saved-${savedDraftIndex++}`;
+    cssHighlights.set(name, new HighlightCtor(...ranges));
+    highlightStyle.textContent += `::highlight(${name}) { background-color: ${hexToRgba(DRAFT_COLOR, dark ? 0.3 : 0.18)}; text-decoration-line: underline; text-decoration-style: dashed; text-decoration-color: ${hexToRgba(DRAFT_COLOR, dark ? 0.95 : 0.85)}; text-decoration-thickness: 2px; text-decoration-skip-ink: none; }
+`;
+  }
+  if (state.draftSelection) {
+    const ranges = sourceRangeToDomRanges(article, state.doc.map, state.draftSelection.start, state.draftSelection.end);
+    if (ranges.length > 0) {
+      const name = "trees-draft";
+      cssHighlights.set(name, new HighlightCtor(...ranges));
+      highlightStyle.textContent += `::highlight(${name}) { background-color: ${hexToRgba(DRAFT_COLOR, dark ? 0.44 : 0.28)}; text-decoration-line: underline; text-decoration-style: solid; text-decoration-color: ${hexToRgba(DRAFT_COLOR, 0.92)}; text-decoration-thickness: 2.5px; text-decoration-skip-ink: none; }
+`;
+    }
   }
 }
 function rangeAtPoint(x, y) {
@@ -1075,7 +1605,7 @@ function hideHighlightHover() {
     state.hoverThreadId = null;
     updateHighlights();
   }
-  article.classList.remove("over-highlight");
+  article.classList.remove("over-highlight", "over-draft");
   tooltip.hidden = true;
 }
 function renderHighlightTooltip(th) {
@@ -1110,9 +1640,13 @@ function handleArticleMouseMove(ev) {
   }
   article.classList.toggle("over-highlight", !!hit);
   if (!hit) {
+    const range = rangeAtPoint(ev.clientX, ev.clientY);
+    const src = range && article.contains(range.startContainer) ? pointToSource(article, state.doc.map, range.startContainer, range.startOffset) : null;
+    article.classList.toggle("over-draft", src !== null && !!draftAtSource(src));
     tooltip.hidden = true;
     return;
   }
+  article.classList.remove("over-draft");
   renderHighlightTooltip(hit);
   tooltip.hidden = false;
   const rect = tooltip.getBoundingClientRect();
@@ -1126,6 +1660,11 @@ function handleArticleMouseMove(ev) {
 function hidePopover() {
   popover.hidden = true;
   popover.innerHTML = "";
+  flushDraftSave();
+  if (state.draftSelection) {
+    state.draftSelection = null;
+    updateHighlights();
+  }
 }
 function handleSelection() {
   if (!state.doc) return;
@@ -1145,9 +1684,100 @@ function handleSelection() {
   state.lastSelection = { selection: resolved, text };
   showPopover(resolved, range.getBoundingClientRect());
 }
+function positionPopover(rect) {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const popRect = popover.getBoundingClientRect();
+  let left = rect.left + rect.width / 2 - popRect.width / 2;
+  let top = rect.bottom + 8;
+  if (top + popRect.height > vh - 8) top = Math.max(8, rect.top - popRect.height - 8);
+  left = Math.max(8, Math.min(left, vw - popRect.width - 8));
+  popover.style.left = `${left}px`;
+  popover.style.top = `${top}px`;
+}
+function showCommentForm(sel, draftSessionID, rect) {
+  popover.hidden = false;
+  popover.innerHTML = "";
+  state.draftSelection = { start: sel.start, end: sel.end };
+  updateHighlights();
+  const api = state.api;
+  const form = el("div", "pop-form");
+  const ta = document.createElement("textarea");
+  ta.placeholder = "Leave a comment\u2026";
+  ta.value = loadCommentDraft(sel.start, sel.end);
+  ta.addEventListener("input", () => {
+    setLocalCommentDraft(sel.start, sel.end, ta.value);
+    scheduleDraftSave(api, draftSessionID, sel.start, sel.end, ta.value);
+  });
+  const hint = el("div", "comment-hint", "Enter sends \xB7 Shift+Enter newline");
+  const row = el("div", "btn-row");
+  const submit = el("button", "btn primary", "Comment");
+  const cancel = el("button", "btn", "Cancel");
+  const discard = el("button", "btn danger", "Discard");
+  discard.title = "Delete saved draft";
+  let submitting = false;
+  const submitComment = async (e) => {
+    e?.stopPropagation();
+    if (submitting) return;
+    const text = ta.value.trim();
+    if (!text) return;
+    submitting = true;
+    submit.disabled = true;
+    try {
+      const th = await api.createComment(sel.start, sel.end, text);
+      cancelPendingDraftSave(draftSessionID, sel.start, sel.end);
+      setLocalCommentDraft(sel.start, sel.end, "");
+      enqueueDraftOperation(() => api.deleteDraft(sel.start, sel.end));
+      hidePopover();
+      state.lastSelection = null;
+      window.getSelection()?.removeAllRanges();
+      await refreshAll(false);
+      setActiveThread(th.id);
+    } catch (err) {
+      toast(errorMessage(err));
+    } finally {
+      submitting = false;
+      submit.disabled = false;
+    }
+  };
+  submit.onclick = (e) => void submitComment(e);
+  ta.addEventListener("keydown", (ev) => {
+    const ke = ev;
+    if (ke.key === "Enter" && !ke.shiftKey && !ke.isComposing) {
+      ev.preventDefault();
+      void submitComment(ev);
+    }
+  });
+  cancel.onclick = (e) => {
+    e.stopPropagation();
+    hidePopover();
+  };
+  discard.onclick = (e) => {
+    e.stopPropagation();
+    cancelPendingDraftSave(draftSessionID, sel.start, sel.end);
+    ta.value = "";
+    setLocalCommentDraft(sel.start, sel.end, "");
+    enqueueDraftOperation(() => api.deleteDraft(sel.start, sel.end));
+    hidePopover();
+  };
+  row.appendChild(submit);
+  row.appendChild(discard);
+  row.appendChild(cancel);
+  form.appendChild(ta);
+  form.appendChild(hint);
+  form.appendChild(row);
+  popover.appendChild(form);
+  positionPopover(rect);
+  ta.focus();
+}
 function showPopover(sel, rect) {
   popover.innerHTML = "";
   popover.hidden = false;
+  flushDraftSave();
+  if (state.draftSelection) {
+    state.draftSelection = null;
+    updateHighlights();
+  }
   if (state.reattachThreadId) {
     const thId = state.reattachThreadId;
     const th = state.threads.find((t) => t.id === thId);
@@ -1178,50 +1808,11 @@ function showPopover(sel, rect) {
     const commentBtn = el("button", "btn primary", "Comment");
     commentBtn.onclick = (ev) => {
       ev.stopPropagation();
-      const form = el("div", "pop-form");
-      const ta = document.createElement("textarea");
-      ta.placeholder = "Leave a comment\u2026";
-      const row = el("div", "btn-row");
-      const submit = el("button", "btn primary", "Comment");
-      const cancel = el("button", "btn", "Cancel");
-      submit.onclick = async (e) => {
-        e.stopPropagation();
-        const text = ta.value.trim();
-        if (!text) return;
-        try {
-          const th = await state.api.createComment(sel.start, sel.end, text);
-          hidePopover();
-          state.lastSelection = null;
-          window.getSelection()?.removeAllRanges();
-          await refreshAll(false);
-          setActiveThread(th.id);
-        } catch (err) {
-          toast(errorMessage(err));
-        }
-      };
-      cancel.onclick = (e) => {
-        e.stopPropagation();
-        hidePopover();
-      };
-      row.appendChild(submit);
-      row.appendChild(cancel);
-      form.appendChild(ta);
-      form.appendChild(row);
-      popover.innerHTML = "";
-      popover.appendChild(form);
-      ta.focus();
+      showCommentForm(sel, state.session.id, rect);
     };
     popover.appendChild(commentBtn);
   }
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
-  const popRect = popover.getBoundingClientRect();
-  let left = rect.left + rect.width / 2 - popRect.width / 2;
-  let top = rect.bottom + 8;
-  if (top + popRect.height > vh - 8) top = Math.max(8, rect.top - popRect.height - 8);
-  left = Math.max(8, Math.min(left, vw - popRect.width - 8));
-  popover.style.left = `${left}px`;
-  popover.style.top = `${top}px`;
+  positionPopover(rect);
 }
 function fmtTokens(n) {
   if (!isFinite(n) || n <= 0) return "0";
@@ -1269,10 +1860,14 @@ function isContextDanger(ctx) {
   return !!ctx && ctx.available && ctx.max > 0 && ctx.used / ctx.max >= 0.95;
 }
 async function refreshAgent() {
+  const api = state.api;
   try {
-    state.agent = await state.api.getAgent();
+    const view = await api.getAgent();
+    if (api !== state.api) return;
+    state.agent = view;
     renderAgent();
   } catch (e) {
+    if (api !== state.api) return;
     if (!state.agent) {
       state.agent = {
         available: false,
@@ -1607,9 +2202,66 @@ function setupListeners() {
   };
   window.addEventListener("resize", () => {
     if (!agentPanel.hidden) positionAgentPanel();
+    applyRailWidth(railWidth);
   });
   $("rail-toggle").onclick = () => setRailCollapsed(!state.railCollapsed);
   $("rail-close").onclick = () => setRailCollapsed(true);
+  resizer.addEventListener("pointerdown", (ev) => {
+    const pe = ev;
+    if (pe.button !== 0) return;
+    ev.preventDefault();
+    try {
+      resizer.setPointerCapture(pe.pointerId);
+    } catch {
+    }
+    rail.classList.add("resizing");
+    const right = rail.getBoundingClientRect().right;
+    const move = (e) => {
+      const { min, max } = railBounds();
+      railWidth = Math.min(max, Math.max(min, right - e.clientX));
+      applyRailWidth(railWidth, true);
+    };
+    const up = (e) => {
+      resizer.removeEventListener("pointermove", move);
+      resizer.removeEventListener("pointerup", up);
+      resizer.removeEventListener("pointercancel", up);
+      rail.classList.remove("resizing");
+      try {
+        if (resizer.hasPointerCapture(e.pointerId)) resizer.releasePointerCapture(e.pointerId);
+      } catch {
+      }
+    };
+    resizer.addEventListener("pointermove", move);
+    resizer.addEventListener("pointerup", up);
+    resizer.addEventListener("pointercancel", up);
+  });
+  resizer.addEventListener("keydown", (ev) => {
+    const ke = ev;
+    if (ke.key !== "ArrowLeft" && ke.key !== "ArrowRight") return;
+    ke.preventDefault();
+    const { min, max } = railBounds();
+    const current = Math.min(max, Math.max(min, railWidth));
+    railWidth = Math.min(max, Math.max(min, current + (ke.key === "ArrowLeft" ? 16 : -16)));
+    applyRailWidth(railWidth, true);
+  });
+  $("tab-comments").onclick = () => setRailTab("comments");
+  $("tab-chat").onclick = () => setRailTab("chat");
+  $("session-select").onchange = (ev) => {
+    const sel = ev.target;
+    void activateSessionAction(sel.value);
+  };
+  $("clear-session-btn").onclick = () => void clearSessionAction();
+  $("chat-form").onsubmit = (ev) => {
+    ev.preventDefault();
+    void sendChatMessage();
+  };
+  $("chat-input").addEventListener("keydown", (ev) => {
+    const ke = ev;
+    if (ke.key === "Enter" && !ke.shiftKey && !ke.isComposing) {
+      ev.preventDefault();
+      void sendChatMessage();
+    }
+  });
   $("modal-close").onclick = () => closeModal();
   modal.addEventListener("click", (ev) => {
     if (ev.target === modal) closeModal();
@@ -1621,8 +2273,15 @@ function setupListeners() {
       else if (!agentPanel.hidden) setAgentPanelOpen(false);
     }
   });
-  article.addEventListener("mouseup", () => window.setTimeout(handleSelection, 0));
-  article.addEventListener("keyup", () => window.setTimeout(handleSelection, 0));
+  const scheduleSelectionCheck = () => {
+    if (selectionCheckTimer !== null) window.clearTimeout(selectionCheckTimer);
+    selectionCheckTimer = window.setTimeout(() => {
+      selectionCheckTimer = null;
+      handleSelection();
+    }, 0);
+  };
+  article.addEventListener("mouseup", scheduleSelectionCheck);
+  article.addEventListener("keyup", scheduleSelectionCheck);
   article.addEventListener("mousemove", handleArticleMouseMove);
   article.addEventListener("mouseleave", hideHighlightHover);
   docScroll.addEventListener("scroll", () => {
@@ -1639,7 +2298,24 @@ function setupListeners() {
     const hit = state.threads.find(
       (t) => t.status === "open" && !t.anchor.unanchored && src >= t.anchor.start && src <= t.anchor.end
     );
-    setActiveThread(hit ? hit.id : null);
+    if (hit) {
+      setActiveThread(hit.id);
+      return;
+    }
+    const draft = draftAtSource(src);
+    if (draft) {
+      if (selectionCheckTimer !== null) {
+        window.clearTimeout(selectionCheckTimer);
+        selectionCheckTimer = null;
+      }
+      setActiveThread(null);
+      state.reattachThreadId = null;
+      const ranges = sourceRangeToDomRanges(article, state.doc.map, draft.start, draft.end);
+      const rect = ranges.length ? ranges[0].getBoundingClientRect() : range.getBoundingClientRect();
+      showCommentForm({ start: draft.start, end: draft.end }, state.session.id, rect);
+      return;
+    }
+    setActiveThread(null);
   });
   document.addEventListener("mousedown", (ev) => {
     const target = ev.target;

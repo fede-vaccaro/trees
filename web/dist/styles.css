@@ -427,6 +427,7 @@ select:focus, textarea:focus { outline: none; border-color: var(--accent); box-s
 .markdown-body .tok-text { color: #e5e7eb; }
 
 .comment-rail {
+  position: relative;
   width: var(--rail-width);
   flex: 0 0 var(--rail-width);
   border-left: 1px solid var(--border);
@@ -437,6 +438,31 @@ select:focus, textarea:focus { outline: none; border-color: var(--accent); box-s
   transition: width 0.18s ease, flex-basis 0.18s ease;
 }
 .comment-rail.collapsed { display: none; }
+.comment-rail.resizing { transition: none; user-select: none; }
+.rail-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  width: 8px;
+  cursor: col-resize;
+  z-index: 30;
+  touch-action: none;
+}
+.rail-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background-color 0.15s ease;
+}
+.rail-resizer:hover::after,
+.rail-resizer:focus-visible::after,
+.comment-rail.resizing .rail-resizer::after { background: var(--accent); }
+.rail-resizer:focus-visible { outline: none; }
 .rail-hint {
   padding: 9px 16px;
   font-size: 12px;
@@ -445,7 +471,85 @@ select:focus, textarea:focus { outline: none; border-color: var(--accent); box-s
   background: color-mix(in srgb, var(--accent-soft) 60%, transparent);
   border-bottom: 1px solid var(--border);
 }
+.rail-tab-list { display: flex; align-items: center; gap: 2px; }
+.rail-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  padding: 5px 10px;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+}
+.rail-tab:hover { color: var(--text); background: var(--surface-2); }
+.rail-tab.active { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
+.rail-tab:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.rail-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .threads { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+.chat-messages .messages { gap: 8px; }
+.chat-context-entry {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--thread-color, var(--accent));
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
+  background: var(--surface);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.chat-context-entry:hover { background: var(--surface-2); }
+.chat-context-entry:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.chat-context-entry.agent { background: color-mix(in srgb, var(--agent-bg) 55%, var(--surface)); }
+.chat-context-entry.queue { padding: 6px; cursor: default; }
+.chat-context-entry.queue .queue-box { background: transparent; border: 0; padding: 2px; }
+.chat-context-meta { margin-bottom: 4px; color: var(--thread-color, var(--accent)); }
+.chat-context-edit {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+}
+.chat-context-edit .btn { padding: 2px 7px; font-size: 11px; }
+.rail-session-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.rail-session-bar select {
+  flex: 1;
+  min-width: 0;
+  max-width: none;
+  font-size: 12px;
+}
+.rail-clear-btn {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+.chat-composer {
+  border-top: 1px solid var(--border);
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+}
+.chat-composer textarea { min-height: 54px; max-height: 180px; }
+.chat-composer-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.chat-hint, .comment-hint { font-size: 11px; color: var(--faint); }
+.chat-composer .btn { padding: 5px 12px; }
 .empty-rail { color: var(--muted); font-size: 13px; padding: 16px 8px; line-height: 1.5; }
 
 .thread-card {
@@ -711,7 +815,7 @@ textarea::placeholder { color: var(--faint); }
   box-shadow: var(--shadow-md);
 }
 
-.over-highlight { cursor: pointer; }
+.over-highlight, .over-draft { cursor: pointer; }
 
 @media (max-width: 1300px) {
   .revision-control .muted-label { display: none; }

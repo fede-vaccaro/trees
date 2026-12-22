@@ -130,10 +130,26 @@ func BuildPromptWithHistory(documentPath string, a anchor.Anchor, comment string
 	}
 	parts = append(parts, "[...]")
 	contextLine := strings.Join(parts, " ")
+	header := fmt.Sprintf("Document: %s\nHighlighted: %s\nContext: %s", documentPath, a.Quote, contextLine)
+	return buildPromptWithHeader(header, "Comment", "comment", "this thread", comment, history)
+}
+
+// BuildChatPrompt builds a chat message prompt for the document's session.
+func BuildChatPrompt(documentPath, message string) string {
+	return BuildChatPromptWithHistory(documentPath, message, nil)
+}
+
+// BuildChatPromptWithHistory builds a chat prompt and prepends its restored
+// conversation when compaction dropped it from the model context.
+func BuildChatPromptWithHistory(documentPath, message string, history []PromptHistoryMessage) string {
+	return buildPromptWithHeader("Document: "+documentPath, "Chat message", "chat message", "this chat", message, history)
+}
+
+func buildPromptWithHeader(header, label, kind, scope, message string, history []PromptHistoryMessage) string {
 	if len(history) == 0 {
 		return fmt.Sprintf(
-			"Document: %s\nHighlighted: %s\nContext: %s\nComment: %s\n\nReply in this session. Edit the document only if the comment calls for a change.",
-			documentPath, a.Quote, contextLine, comment,
+			"%s\n%s: %s\n\nReply in this session. Edit the document only if the %s calls for a change.",
+			header, label, message, kind,
 		)
 	}
 	var transcript strings.Builder
@@ -148,8 +164,8 @@ func BuildPromptWithHistory(documentPath string, a anchor.Anchor, comment string
 		fmt.Fprintf(&transcript, "[%s]\n%s", role, strings.TrimSpace(msg.Body))
 	}
 	return fmt.Sprintf(
-		"Document: %s\nHighlighted: %s\nContext: %s\n\nEarlier conversation in this thread (the model context was compacted; here is the full previous exchange):\n\n%s\n\nNew comment: %s\n\nReply in this session. Edit the document only if the comment calls for a change.",
-		documentPath, a.Quote, contextLine, transcript.String(), comment,
+		"%s\n\nEarlier conversation in %s (the model context was compacted; here is the full previous exchange):\n\n%s\n\nNew %s: %s\n\nReply in this session. Edit the document only if the %s calls for a change.",
+		header, scope, transcript.String(), kind, message, kind,
 	)
 }
 

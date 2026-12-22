@@ -187,37 +187,46 @@ func (rs *runtimeSession) processQueued(ctx context.Context, item *store.QueueIt
 		rs.markFailed(ctx, item, err.Error())
 		return outcomeContinue
 	}
-	a, err := parseAnchorJSON(th.AnchorJSON)
-	if err != nil {
-		rs.opMu.Unlock()
-		rs.markFailed(ctx, item, "invalid anchor: "+err.Error())
-		return outcomeContinue
-	}
-	resolved, ok := anchor.Resolve(a, content, baseRev.ID)
-	var resolvedJSON string
-	if ok && !resolved.Unanchored {
-		resolved.Unanchored = false
-		b, _ := json.Marshal(resolved)
-		resolvedJSON = string(b)
-		if err := rs.mgr.store.UpdateThreadAnchor(th.ID, resolvedJSON, baseRev.ID); err != nil {
+	var resolved anchor.Anchor
+	if th.Kind != "chat" {
+		a, err := parseAnchorJSON(th.AnchorJSON)
+		if err != nil {
 			rs.opMu.Unlock()
-			rs.markFailed(ctx, item, err.Error())
+			rs.markFailed(ctx, item, "invalid anchor: "+err.Error())
 			return outcomeContinue
 		}
-	} else {
-		resolved.Unanchored = true
-		b, _ := json.Marshal(resolved)
-		resolvedJSON = string(b)
-		_ = rs.mgr.store.UpdateThreadAnchor(th.ID, resolvedJSON, th.LastResolvedRevision)
-		att, _ := json.Marshal(Attention{Kind: "anchor", Message: "The highlighted text could not be identified unambiguously in the current document."})
-		_ = rs.mgr.store.SetQueueAttention(item.ID, string(att))
-		rs.opMu.Unlock()
-		rs.notifyArea("threads", "")
-		return outcomeParked
+		var ok bool
+		resolved, ok = anchor.Resolve(a, content, baseRev.ID)
+		var resolvedJSON string
+		if ok && !resolved.Unanchored {
+			resolved.Unanchored = false
+			b, _ := json.Marshal(resolved)
+			resolvedJSON = string(b)
+			if err := rs.mgr.store.UpdateThreadAnchor(th.ID, resolvedJSON, baseRev.ID); err != nil {
+				rs.opMu.Unlock()
+				rs.markFailed(ctx, item, err.Error())
+				return outcomeContinue
+			}
+		} else {
+			resolved.Unanchored = true
+			b, _ := json.Marshal(resolved)
+			resolvedJSON = string(b)
+			_ = rs.mgr.store.UpdateThreadAnchor(th.ID, resolvedJSON, th.LastResolvedRevision)
+			att, _ := json.Marshal(Attention{Kind: "anchor", Message: "The highlighted text could not be identified unambiguously in the current document."})
+			_ = rs.mgr.store.SetQueueAttention(item.ID, string(att))
+			rs.opMu.Unlock()
+			rs.notifyArea("threads", "")
+			return outcomeParked
+		}
 	}
 
 	history, includeHistory := rs.promptHistory(ctx, item, th, ocID)
-	prompt := BuildPromptWithHistory(sess.DocumentPath, resolved, item.Comment, history)
+	var prompt string
+	if th.Kind == "chat" {
+		prompt = BuildChatPromptWithHistory(sess.DocumentPath, item.Comment, history)
+	} else {
+		prompt = BuildPromptWithHistory(sess.DocumentPath, resolved, item.Comment, history)
+	}
 	msgID := item.OpenCodeMessageID
 	if msgID == "" {
 		msgID = store.StableOpenCodeMessageID(item.ID)

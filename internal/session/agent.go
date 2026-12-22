@@ -128,6 +128,9 @@ func (m *Manager) SelectModel(ctx context.Context, sessionID string, sel ModelSe
 	if err != nil {
 		return nil, err
 	}
+	if !sess.ArchivedAt.IsZero() {
+		return nil, ErrArchived
+	}
 	models, err := m.backend.Models(ctx, sessionID)
 	if err != nil {
 		return nil, err

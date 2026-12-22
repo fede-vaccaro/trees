@@ -5,8 +5,15 @@ export interface Session {
   documentPath: string;
   primaryRoot: string;
   opencodeSessionId?: string;
+  archivedAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SessionSummary extends Session {
+  active: boolean;
+  commentCount: number;
+  chatCount: number;
 }
 
 export interface Repo {
@@ -90,6 +97,12 @@ export interface ThreadView {
   queueItems: QueueItem[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CommentDraft {
+  start: number;
+  end: number;
+  text: string;
 }
 
 export interface Revision {
@@ -196,6 +209,38 @@ export class Api {
 
   async getThreads(): Promise<{ threads: ThreadView[] }> {
     return request("GET", `/api/sessions/${encodeURIComponent(this.sessionId)}/threads`);
+  }
+
+  async getChat(): Promise<ThreadView> {
+    return request("GET", `/api/sessions/${encodeURIComponent(this.sessionId)}/chat`);
+  }
+
+  async getDrafts(): Promise<{ drafts: CommentDraft[] }> {
+    return request("GET", `/api/sessions/${encodeURIComponent(this.sessionId)}/drafts`);
+  }
+
+  async saveDraft(start: number, end: number, text: string): Promise<{ drafts: CommentDraft[] }> {
+    return request("PUT", `/api/sessions/${encodeURIComponent(this.sessionId)}/drafts`, { start, end, text });
+  }
+
+  async deleteDraft(start: number, end: number): Promise<{ drafts: CommentDraft[] }> {
+    return request("DELETE", `/api/sessions/${encodeURIComponent(this.sessionId)}/drafts?start=${start}&end=${end}`);
+  }
+
+  async sendChatMessage(message: string): Promise<ThreadView> {
+    return request("POST", `/api/sessions/${encodeURIComponent(this.sessionId)}/chat`, { message });
+  }
+
+  async getHistory(): Promise<{ sessions: SessionSummary[] }> {
+    return request("GET", `/api/sessions/${encodeURIComponent(this.sessionId)}/history`);
+  }
+
+  async clearSession(): Promise<{ session: Session; references: Repo[] }> {
+    return request("POST", `/api/sessions/${encodeURIComponent(this.sessionId)}/clear`, {});
+  }
+
+  async activateSession(sessionId: string): Promise<{ session: Session; references: Repo[] }> {
+    return request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/activate`, {});
   }
 
   async createComment(start: number, end: number, comment: string): Promise<ThreadView> {

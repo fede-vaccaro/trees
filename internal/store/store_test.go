@@ -1,7 +1,9 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -236,4 +238,131 @@ func TestAgentSettingsAndHistoryFlag(t *testing.T) {
 		t.Errorf("retry should clear history_included: %+v", retried)
 	}
 	_ = th
+}
+
+func TestSessionHistoryMigrationAndClear(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "trees.db")
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range []string{"0001_init.sql", "0002_agent_context.sql", "0003_chat.sql"} {
+		body, err := migrationFS.ReadFile("migrations/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(string(body)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, err := db.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, i+1, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = db.Exec(`INSERT INTO sessions(id, document_path, primary_root, opencode_session_id, created_at, updated_at) VALUES('ses_old','/repo/doc.md','/repo','ses_oc',1000,1000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.Exec(`INSERT INTO repos(session_id, path, alias) VALUES('ses_old','/refs/a','a')`)
+	_, _ = db.Exec(`INSERT INTO revisions(id, session_id, content_hash, source, created_at) VALUES('rev_1','ses_old','hash1','external',1000)`)
+	_, _ = db.Exec(`INSERT INTO threads(id, session_id, status, anchor_json, created_at, updated_at) VALUES('thr_1','ses_old','open','{}',1000,1000)`)
+	_, _ = db.Exec(`INSERT INTO messages(id, thread_id, author, body, created_at) VALUES('msg_1','thr_1','user','old comment',1000)`)
+	_, _ = db.Exec(`INSERT INTO session_agent_settings(session_id, provider_id, model_id, variant, updated_at) VALUES('ses_old','fake','model-a','high',1000)`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	old, err := s.GetSession("ses_old")
+	if err != nil || !old.ArchivedAt.IsZero() || old.OpenCodeSessionID != "ses_oc" {
+		t.Fatalf("migrated session = %+v %v", old, err)
+	}
+	history, err := s.ListSessionSummariesByDocument("/repo/doc.md")
+	if err != nil || len(history) != 1 || !history[0].Active || history[0].CommentCount != 1 {
+		t.Fatalf("history after migration = %+v %v", history, err)
+	}
+	fresh, err := s.ArchiveAndCreateSession("ses_old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.ID == old.ID || fresh.OpenCodeSessionID != "" || !fresh.ArchivedAt.IsZero() {
+		t.Fatalf("fresh session = %+v", fresh)
+	}
+	oldArchived, _ := s.GetSession("ses_old")
+	if oldArchived.ArchivedAt.IsZero() {
+		t.Error("old session was not archived")
+	}
+	if repos, _ := s.ListRepos(fresh.ID); len(repos) != 1 || repos[0].Alias != "a" {
+		t.Errorf("copied repos = %+v", repos)
+	}
+	if settings, err := s.GetAgentSettings(fresh.ID); err != nil || settings.ModelID != "model-a" || settings.Variant != "high" {
+		t.Errorf("copied settings = %+v %v", settings, err)
+	}
+	if threads, _ := s.ListThreads("ses_old"); len(threads) != 1 {
+		t.Errorf("old threads lost = %+v", threads)
+	}
+	if threads, _ := s.ListThreads(fresh.ID); len(threads) != 0 {
+		t.Errorf("fresh session inherited threads = %+v", threads)
+	}
+	history, _ = s.ListSessionSummariesByDocument("/repo/doc.md")
+	if len(history) != 2 || !history[0].Active || history[0].ID != fresh.ID || history[1].Active || history[1].CommentCount != 1 {
+		t.Errorf("history after clear = %+v", history)
+	}
+	activated, err := s.ActivateSession("ses_old")
+	if err != nil || !activated.ArchivedAt.IsZero() || activated.ID != "ses_old" {
+		t.Fatalf("activated = %+v %v", activated, err)
+	}
+	history, _ = s.ListSessionSummariesByDocument("/repo/doc.md")
+	if len(history) != 2 || history[0].Active != (history[0].ID == "ses_old") || history[1].Active != (history[1].ID == "ses_old") {
+		t.Errorf("history after activate = %+v", history)
+	}
+}
+
+func TestCommentDraftsPersistAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := s.GetOrCreateSession("/repo/doc.md", "/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveCommentDraft(sess.ID, 2, 6, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveCommentDraft(sess.ID, 2, 6, "updated"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveCommentDraft(sess.ID, 10, 14, "second"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveCommentDraft(sess.ID, 20, 24, "remove me"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteCommentDraft(sess.ID, 20, 24); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	drafts, err := s.ListCommentDrafts(sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(drafts) != 2 || drafts[0].Start != 2 || drafts[0].End != 6 || drafts[0].Text != "updated" || drafts[1].Text != "second" {
+		t.Fatalf("drafts after reopen = %+v", drafts)
+	}
 }

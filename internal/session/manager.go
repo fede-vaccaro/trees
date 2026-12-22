@@ -26,6 +26,7 @@ var (
 	ErrInvalidSelection = errors.New("invalid selection")
 	ErrAgentUnavailable = errors.New("agent backend is unavailable")
 	ErrInvalidModel     = errors.New("invalid model selection")
+	ErrArchived         = errors.New("session is archived")
 )
 
 // Notice is emitted when session state changes (for the UI event stream).
@@ -157,7 +158,7 @@ func (m *Manager) Backend() AgentBackend { return m.backend }
 
 // Start loads stored sessions and starts their watchers/workers.
 func (m *Manager) Start(ctx context.Context) error {
-	sessions, err := m.store.ListSessions()
+	sessions, err := m.store.ListActiveSessions()
 	if err != nil {
 		return err
 	}
@@ -183,6 +184,8 @@ func (m *Manager) Close(ctx context.Context) error {
 type runtimeSession struct {
 	mgr       *Manager
 	sessionID string
+	ctx       context.Context
+	cancel    context.CancelFunc
 	opMu      sync.Mutex
 	wake      chan struct{}
 
@@ -202,9 +205,12 @@ func (m *Manager) ensureRuntime(sessionID string) (*runtimeSession, error) {
 		m.mu.Unlock()
 		return rs, nil
 	}
+	ctx, cancel := context.WithCancel(m.ctx)
 	rs := &runtimeSession{
 		mgr:           m,
 		sessionID:     sessionID,
+		ctx:           ctx,
+		cancel:        cancel,
 		wake:          make(chan struct{}, 1),
 		compactSignal: make(chan struct{}, 1),
 		docCache:      map[string]*doc.Result{},
@@ -216,32 +222,52 @@ func (m *Manager) ensureRuntime(sessionID string) (*runtimeSession, error) {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		rs.watchLoop(m.ctx)
+		rs.watchLoop(ctx)
 	}()
 	if m.backend != nil {
 		m.wg.Add(1)
 		go func() {
 			defer m.wg.Done()
-			rs.workerLoop(m.ctx)
+			rs.workerLoop(ctx)
 		}()
 		m.wg.Add(1)
 		go func() {
 			defer m.wg.Done()
-			rs.eventLoop(m.ctx)
+			rs.eventLoop(ctx)
 		}()
 	}
 	return rs, nil
 }
 
+func (m *Manager) stopRuntime(sessionID string) {
+	m.mu.Lock()
+	rs := m.sessions[sessionID]
+	delete(m.sessions, sessionID)
+	m.mu.Unlock()
+	if rs != nil && rs.cancel != nil {
+		rs.cancel()
+	}
+}
+
+func (m *Manager) stopBackendServer(sessionID string) {
+	if s, ok := m.backend.(interface{ StopServer(string) error }); ok {
+		_ = s.StopServer(sessionID)
+	}
+}
+
 func (m *Manager) runtime(sessionID string) (*runtimeSession, error) {
+	sess, err := m.store.GetSession(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if !sess.ArchivedAt.IsZero() {
+		return nil, ErrArchived
+	}
 	m.mu.Lock()
 	rs, ok := m.sessions[sessionID]
 	m.mu.Unlock()
 	if ok {
 		return rs, nil
-	}
-	if _, err := m.store.GetSession(sessionID); err != nil {
-		return nil, err
 	}
 	return m.ensureRuntime(sessionID)
 }
@@ -416,10 +442,132 @@ func (m *Manager) Session(id string) (*store.Session, error) { return m.store.Ge
 // ListSessions returns all sessions.
 func (m *Manager) ListSessions() ([]store.Session, error) { return m.store.ListSessions() }
 
+// SessionHistory lists the current and past sessions for sessionID's document.
+func (m *Manager) SessionHistory(ctx context.Context, sessionID string) ([]store.SessionSummary, error) {
+	sess, err := m.store.GetSession(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return m.store.ListSessionSummariesByDocument(sess.DocumentPath)
+}
+
+// ClearSession archives sessionID and starts a fresh active session for its
+// document.
+func (m *Manager) ClearSession(ctx context.Context, sessionID string) (*store.Session, error) {
+	sess, err := m.store.GetSession(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if !sess.ArchivedAt.IsZero() {
+		return nil, ErrArchived
+	}
+	rs, err := m.runtime(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	rs.compactMu.Lock()
+	compacting := rs.compacting
+	rs.compactMu.Unlock()
+	if compacting {
+		return nil, ErrBusy
+	}
+	rs.opMu.Lock()
+	unfinished, err := m.store.ListUnfinishedQueueItems(sessionID)
+	if err != nil {
+		rs.opMu.Unlock()
+		return nil, err
+	}
+	if len(unfinished) > 0 {
+		rs.opMu.Unlock()
+		return nil, ErrBusy
+	}
+	fresh, err := m.store.ArchiveAndCreateSession(sessionID)
+	rs.opMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	m.stopRuntime(sessionID)
+	m.stopBackendServer(sessionID)
+	return m.resumeActiveSession(fresh)
+}
+
+// ActivateSession switches a document back to an archived session.
+func (m *Manager) ActivateSession(ctx context.Context, sessionID string) (*store.Session, error) {
+	target, err := m.store.GetSession(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if target.ArchivedAt.IsZero() {
+		return target, nil
+	}
+	current, err := m.store.GetActiveSessionByDocument(target.DocumentPath)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	var activated *store.Session
+	if current != nil {
+		rs, err := m.runtime(current.ID)
+		if err != nil {
+			return nil, err
+		}
+		rs.compactMu.Lock()
+		compacting := rs.compacting
+		rs.compactMu.Unlock()
+		if compacting {
+			return nil, ErrBusy
+		}
+		rs.opMu.Lock()
+		unfinished, err := m.store.ListUnfinishedQueueItems(current.ID)
+		if err != nil {
+			rs.opMu.Unlock()
+			return nil, err
+		}
+		if len(unfinished) > 0 {
+			rs.opMu.Unlock()
+			return nil, ErrBusy
+		}
+		activated, err = m.store.ActivateSession(sessionID)
+		rs.opMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		m.stopRuntime(current.ID)
+		m.stopBackendServer(current.ID)
+	} else {
+		if activated, err = m.store.ActivateSession(sessionID); err != nil {
+			return nil, err
+		}
+	}
+	return m.resumeActiveSession(activated)
+}
+
+func (m *Manager) resumeActiveSession(sess *store.Session) (*store.Session, error) {
+	rs, err := m.ensureRuntime(sess.ID)
+	if err != nil {
+		return nil, err
+	}
+	rs.opMu.Lock()
+	current, err := m.store.GetSession(sess.ID)
+	if err == nil {
+		_, err = rs.syncExternalLocked(current)
+	}
+	rs.opMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	rs.wakeWorker()
+	m.notify(Notice{Type: "session", SessionID: sess.ID})
+	return m.store.GetSession(sess.ID)
+}
+
 // SetRepos replaces a session's reference repositories; later runs use them.
 func (m *Manager) SetRepos(ctx context.Context, sessionID string, refs []store.Repo) error {
-	if _, err := m.store.GetSession(sessionID); err != nil {
+	sess, err := m.store.GetSession(sessionID)
+	if err != nil {
 		return err
+	}
+	if !sess.ArchivedAt.IsZero() {
+		return ErrArchived
 	}
 	canon, err := canonicalRefs(refs)
 	if err != nil {
@@ -430,6 +578,47 @@ func (m *Manager) SetRepos(ctx context.Context, sessionID string, refs []store.R
 	}
 	m.notify(Notice{Type: "session", SessionID: sessionID})
 	return nil
+}
+
+// ListCommentDrafts returns saved unsent comment drafts for a session.
+func (m *Manager) ListCommentDrafts(ctx context.Context, sessionID string) ([]store.CommentDraft, error) {
+	if _, err := m.store.GetSession(sessionID); err != nil {
+		return nil, err
+	}
+	return m.store.ListCommentDrafts(sessionID)
+}
+
+// SaveCommentDraft stores a draft; empty text deletes the existing draft.
+func (m *Manager) SaveCommentDraft(ctx context.Context, sessionID string, sel Selection, text string) error {
+	sess, err := m.store.GetSession(sessionID)
+	if err != nil {
+		return err
+	}
+	if !sess.ArchivedAt.IsZero() {
+		return ErrArchived
+	}
+	if sel.Start < 0 || sel.End <= sel.Start {
+		return ErrInvalidSelection
+	}
+	if strings.TrimSpace(text) == "" {
+		return m.store.DeleteCommentDraft(sessionID, sel.Start, sel.End)
+	}
+	return m.store.SaveCommentDraft(sessionID, sel.Start, sel.End, text)
+}
+
+// DeleteCommentDraft removes a saved draft from a session.
+func (m *Manager) DeleteCommentDraft(ctx context.Context, sessionID string, sel Selection) error {
+	sess, err := m.store.GetSession(sessionID)
+	if err != nil {
+		return err
+	}
+	if !sess.ArchivedAt.IsZero() {
+		return ErrArchived
+	}
+	if sel.Start < 0 || sel.End <= sel.Start {
+		return ErrInvalidSelection
+	}
+	return m.store.DeleteCommentDraft(sessionID, sel.Start, sel.End)
 }
 
 // --- Document and revisions ---
@@ -645,7 +834,7 @@ func (rs *runtimeSession) watchLoop(ctx context.Context) {
 				rs.opMu.Lock()
 				defer rs.opMu.Unlock()
 				sess, err := rs.mgr.store.GetSession(rs.sessionID)
-				if err != nil {
+				if err != nil || !sess.ArchivedAt.IsZero() {
 					return
 				}
 				if active, _ := rs.mgr.activeItem(rs.sessionID); active != nil {
@@ -894,6 +1083,62 @@ func (m *Manager) QueueItemViews(ctx context.Context, sessionID string) ([]Queue
 	return out, nil
 }
 
+// ChatThread returns the session's chat view, empty if no chat turn exists yet.
+func (m *Manager) ChatThread(ctx context.Context, sessionID string) (*ThreadView, error) {
+	if _, err := m.store.GetSession(sessionID); err != nil {
+		return nil, err
+	}
+	th, err := m.store.GetChatThread(sessionID)
+	if errors.Is(err, store.ErrNotFound) {
+		return &ThreadView{
+			SessionID:  sessionID,
+			Messages:   []MessageView{},
+			QueueItems: []QueueItemView{},
+		}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return m.threadView(th.ID)
+}
+
+// CreateChatMessage adds a message to the session's chat and queues it behind
+// comments in the same FIFO worker and OpenCode session.
+func (m *Manager) CreateChatMessage(ctx context.Context, sessionID, message string) (*ThreadView, error) {
+	if strings.TrimSpace(message) == "" {
+		return nil, ErrEmptyComment
+	}
+	rs, err := m.runtime(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	rs.opMu.Lock()
+	sess, err := m.store.GetSession(sessionID)
+	if err != nil {
+		rs.opMu.Unlock()
+		return nil, err
+	}
+	if active, _ := m.activeItem(sessionID); active == nil {
+		_, _ = rs.syncExternalLocked(sess)
+	}
+	rev, err := m.store.LatestRevision(sessionID)
+	if err != nil {
+		rev = nil
+	}
+	revID := ""
+	if rev != nil {
+		revID = rev.ID
+	}
+	_, _, _, err = m.store.CreateChatMessage(sessionID, message, revID)
+	rs.opMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	rs.notifyArea("threads", "")
+	rs.wakeWorker()
+	return m.ChatThread(ctx, sessionID)
+}
+
 // CreateComment creates a thread, its first user message and a queued item.
 func (m *Manager) CreateComment(ctx context.Context, sessionID string, sel Selection, comment string) (*ThreadView, error) {
 	if strings.TrimSpace(comment) == "" {
@@ -1053,6 +1298,9 @@ func (m *Manager) SetThreadStatus(ctx context.Context, threadID, status string) 
 	if err != nil {
 		return nil, err
 	}
+	if err := m.requireActiveSession(th.SessionID); err != nil {
+		return nil, err
+	}
 	if err := m.store.UpdateThreadStatus(threadID, status); err != nil {
 		return nil, err
 	}
@@ -1069,6 +1317,9 @@ func (m *Manager) EditQueueComment(ctx context.Context, itemID, comment string) 
 	if err != nil {
 		return err
 	}
+	if err := m.requireActiveSession(item.SessionID); err != nil {
+		return err
+	}
 	if item.State != "needs_attention" && item.State != "queued" {
 		return store.ErrInvalidState
 	}
@@ -1083,6 +1334,9 @@ func (m *Manager) EditQueueComment(ctx context.Context, itemID, comment string) 
 func (m *Manager) RetryQueueItem(ctx context.Context, itemID string) error {
 	item, err := m.store.GetQueueItem(itemID)
 	if err != nil {
+		return err
+	}
+	if err := m.requireActiveSession(item.SessionID); err != nil {
 		return err
 	}
 	if item.State == "needs_attention" {
@@ -1118,6 +1372,9 @@ func (m *Manager) RespondPermission(ctx context.Context, itemID string, allow bo
 	if err != nil {
 		return err
 	}
+	if err := m.requireActiveSession(item.SessionID); err != nil {
+		return err
+	}
 	if sess.OpenCodeSessionID == "" {
 		return errors.New("session has no OpenCode session")
 	}
@@ -1135,6 +1392,17 @@ func (m *Manager) RespondPermission(ctx context.Context, itemID string, allow bo
 	m.notify(Notice{Type: "threads", SessionID: item.SessionID})
 	if rs, err := m.runtime(item.SessionID); err == nil {
 		rs.wakeWorker()
+	}
+	return nil
+}
+
+func (m *Manager) requireActiveSession(sessionID string) error {
+	sess, err := m.store.GetSession(sessionID)
+	if err != nil {
+		return err
+	}
+	if !sess.ArchivedAt.IsZero() {
+		return ErrArchived
 	}
 	return nil
 }

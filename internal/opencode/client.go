@@ -133,6 +133,21 @@ type ContentPart struct {
 	State json.RawMessage `json:"state"`
 }
 
+// TokenUsage is the token breakdown attached to an assistant message.
+type TokenUsage struct {
+	Input     int64 `json:"input"`
+	Output    int64 `json:"output"`
+	Reasoning int64 `json:"reasoning"`
+	Cache     struct {
+		Read  int64 `json:"read"`
+		Write int64 `json:"write"`
+	} `json:"cache"`
+}
+
+func (t TokenUsage) contextTotal() int64 {
+	return t.Input + t.Output + t.Reasoning + t.Cache.Read + t.Cache.Write
+}
+
 // Message is one stored session message. Fields not relevant to a type are
 // empty.
 type Message struct {
@@ -144,6 +159,7 @@ type Message struct {
 	Outcome string          `json:"outcome"`
 	Finish  string          `json:"finish"`
 	Error   json.RawMessage `json:"error"`
+	Tokens  *TokenUsage     `json:"tokens,omitempty"`
 }
 
 // AssistantText joins the text parts of an assistant message.
@@ -454,15 +470,60 @@ func (c *Client) Compact(ctx context.Context, sessionID string) error {
 	return c.do(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/compact", map[string]any{}, nil)
 }
 
-// ContextUsage fetches the active context occupancy for a session.
+// ContextUsage fetches the active context occupancy for a session. Newer
+// OpenCode servers dropped the experimental usage endpoint; when it is absent,
+// derive occupancy from the active context messages and the session model.
 func (c *Client) ContextUsage(ctx context.Context, sessionID string) (*ContextUsage, error) {
 	var resp struct {
 		Data ContextUsage `json:"data"`
 	}
-	if err := c.do(ctx, http.MethodGet, "/api/experimental/session/"+url.PathEscape(sessionID)+"/context/usage", nil, &resp); err != nil {
+	err := c.do(ctx, http.MethodGet, "/api/experimental/session/"+url.PathEscape(sessionID)+"/context/usage", nil, &resp)
+	if err == nil {
+		return &resp.Data, nil
+	}
+	if !IsNotFound(err) {
 		return nil, err
 	}
-	return &resp.Data, nil
+	return c.contextUsageFromMessages(ctx, sessionID)
+}
+
+func (c *Client) contextUsageFromMessages(ctx context.Context, sessionID string) (*ContextUsage, error) {
+	var resp struct {
+		Data []Message `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID)+"/context", nil, &resp); err != nil {
+		return nil, err
+	}
+	usage := &ContextUsage{SessionID: sessionID}
+	var last *TokenUsage
+	for i := range resp.Data {
+		m := &resp.Data[i]
+		if m.Type == "assistant" && m.Tokens != nil {
+			last = m.Tokens
+		}
+		if strings.HasPrefix(m.Type, "compaction") {
+			usage.CompactionCount++
+		}
+	}
+	if last != nil {
+		usage.EstimatedTotal = last.contextTotal()
+		usage.Window.Measured = usage.EstimatedTotal
+		usage.Window.LastOutput = last.Output
+		usage.Window.LastReasoning = last.Reasoning
+	}
+	usage.Compacted = usage.CompactionCount > 0
+	if sess, err := c.GetSession(ctx, sessionID); err == nil && sess.Model != nil {
+		usage.Window.Model = sess.Model
+		if models, err := c.Models(ctx, sess.Location.Directory); err == nil {
+			for _, m := range models {
+				if m.ProviderID == sess.Model.ProviderID && m.ModelID == sess.Model.ID {
+					usage.Window.Limit = m.Limit.Context
+					break
+				}
+			}
+		}
+	}
+	return usage, nil
 }
 
 // ActiveContextIDs returns the ids of messages still present in the active

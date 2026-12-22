@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -404,6 +405,198 @@ func TestBrowserTopbarStableLayout(t *testing.T) {
 	}
 }
 
+func TestBrowserChatTab(t *testing.T) {
+	chrome := findChrome()
+	if chrome == "" {
+		t.Skip("no Chrome/Chromium available for browser test")
+	}
+	stub := newStubBackend()
+	tc := newServerTestWithBackend(t, "# Doc\n\nHello chat.\n", stub)
+	if _, err := tc.mgr.CreateComment(context.Background(), tc.sessionID, session.Selection{Start: 0, End: 4}, "Inline context comment"); err != nil {
+		t.Fatal(err)
+	}
+
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(),
+		chromedp.ExecPath(chrome),
+		chromedp.UserDataDir(t.TempDir()),
+		chromedp.Flag("headless", "new"),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.WindowSize(1400, 900),
+	)
+	defer cancelAlloc()
+	ctx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, 45*time.Second)
+	defer cancelTimeout()
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(tc.httpSrv.URL)); err != nil {
+		t.Fatal(err)
+	}
+	waitBrowser(t, ctx, "comments tab", `document.getElementById('tab-comments').classList.contains('active') && !document.getElementById('comments-pane').hidden`, 10*time.Second)
+	if !evalBool(t, ctx, `(() => { document.getElementById('tab-chat').click(); return true; })()`) {
+		t.Fatal("could not click chat tab")
+	}
+	waitBrowser(t, ctx, "chat tab", `document.getElementById('tab-chat').classList.contains('active') && document.getElementById('comments-pane').hidden && !document.getElementById('chat-pane').hidden && !!document.getElementById('chat-input')`, 3*time.Second)
+	waitBrowser(t, ctx, "comment context inline in chat", `!!document.querySelector('#chat-messages .chat-context-entry') && document.getElementById('chat-messages').textContent.includes('Inline context comment')`, 3*time.Second)
+	if !evalBool(t, ctx, `(() => {
+		const ta = document.getElementById('chat-input');
+		ta.value = 'Hello from chat';
+		ta.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}));
+		return true;
+	})()`) {
+		t.Fatal("could not submit chat with Enter")
+	}
+	waitBrowser(t, ctx, "chat message rendered", `[...document.querySelectorAll('#chat-messages .msg.user')].some((m) => m.textContent.includes('Hello from chat')) && document.getElementById('chat-input').value === ''`, 5*time.Second)
+	waitBrowser(t, ctx, "chat working state", `document.getElementById('chat-messages').textContent.includes('Working…')`, 5*time.Second)
+}
+
+func TestBrowserChatDocumentEditTimelineOrder(t *testing.T) {
+	chrome := findChrome()
+	if chrome == "" {
+		t.Skip("no Chrome/Chromium available for browser test")
+	}
+	stub := newStubBackend()
+	tc := newServerTestWithBackend(t, "# Doc\n\nTimeline order.\n", stub)
+	revs, err := tc.store.ListRevisions(tc.sessionID)
+	if err != nil || len(revs) == 0 {
+		t.Fatalf("revisions = %+v %v", revs, err)
+	}
+	base := revs[0]
+	now := time.Now().UnixMilli()
+	chatID := store.NewID("thr_")
+	itemID := store.NewID("qi_")
+	revID := store.NewID("rev_")
+	db := tc.store.DB()
+	if _, err := db.Exec(`INSERT INTO threads(id, session_id, kind, status, anchor_json, last_resolved_revision, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+		chatID, tc.sessionID, "chat", "open", "", base.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO revisions(id, session_id, parent_id, content_hash, source, producing_queue_item_id, restored_from_id, summary, created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+		revID, tc.sessionID, base.ID, base.ContentHash, "agent", itemID, "", "first edit", now+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, result_revision_id, opencode_message_id, created_at, updated_at, started_at, completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		itemID, tc.sessionID, chatID, "first question", "done", base.ID, revID, "msg_stub", now+1, now+2, now+1, now+2); err != nil {
+		t.Fatal(err)
+	}
+	msgs := []struct {
+		author, body string
+		at           int64
+		revID        string
+	}{
+		{"user", "first question", now + 1, ""},
+		{"agent", "first answer", now + 2, revID},
+		{"user", "second question", now + 3, ""},
+		{"agent", "second answer", now + 4, ""},
+	}
+	for _, m := range msgs {
+		if _, err := db.Exec(`INSERT INTO messages(id, thread_id, author, body, queue_item_id, revision_id, created_at) VALUES(?,?,?,?,?,?,?)`,
+			store.NewID("msg_"), chatID, m.author, m.body, itemID, m.revID, m.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(),
+		chromedp.ExecPath(chrome),
+		chromedp.UserDataDir(t.TempDir()),
+		chromedp.Flag("headless", "new"),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.WindowSize(1400, 900),
+	)
+	defer cancelAlloc()
+	ctx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, 45*time.Second)
+	defer cancelTimeout()
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(tc.httpSrv.URL)); err != nil {
+		t.Fatal(err)
+	}
+	waitBrowser(t, ctx, "comments tab", `document.getElementById('tab-comments').classList.contains('active')`, 10*time.Second)
+	evalBool(t, ctx, `(() => { document.getElementById('tab-chat').click(); return true; })()`)
+	waitBrowser(t, ctx, "chat timeline loaded", `document.getElementById('chat-messages').textContent.includes('second answer')`, 5*time.Second)
+	waitBrowser(t, ctx, "document edit ordered after its response", `(() => {
+		const kids = [...document.querySelectorAll('#chat-messages .messages > *')];
+		const firstAnswer = kids.findIndex((e) => e.classList.contains('msg') && e.textContent.includes('first answer'));
+		const edit = kids.findIndex((e) => e.classList.contains('edit-card') && e.textContent.includes('Document edit: first edit'));
+		const secondAnswer = kids.findIndex((e) => e.classList.contains('msg') && e.textContent.includes('second answer'));
+		return firstAnswer >= 0 && edit === firstAnswer + 1 && secondAnswer > edit;
+	})()`, 5*time.Second)
+}
+
+func TestBrowserCommentDocumentEditTimelineOrder(t *testing.T) {
+	chrome := findChrome()
+	if chrome == "" {
+		t.Skip("no Chrome/Chromium available for browser test")
+	}
+	stub := newStubBackend()
+	tc := newServerTestWithBackend(t, "# Doc\n\nTimeline order.\n", stub)
+	revs, err := tc.store.ListRevisions(tc.sessionID)
+	if err != nil || len(revs) == 0 {
+		t.Fatalf("revisions = %+v %v", revs, err)
+	}
+	base := revs[0]
+	now := time.Now().UnixMilli()
+	th, err := tc.store.CreateThread(tc.sessionID, "open", `{"start":0,"end":5,"quote":"# Doc","blockIndex":0}`, base.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemID := store.NewID("qi_")
+	revID := store.NewID("rev_")
+	db := tc.store.DB()
+	if _, err := db.Exec(`INSERT INTO revisions(id, session_id, parent_id, content_hash, source, producing_queue_item_id, restored_from_id, summary, created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+		revID, tc.sessionID, base.ID, base.ContentHash, "agent", itemID, "", "comment edit", now+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, result_revision_id, opencode_message_id, created_at, updated_at, started_at, completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		itemID, tc.sessionID, th.ID, "first comment", "done", base.ID, revID, "msg_stub", now+1, now+2, now+1, now+2); err != nil {
+		t.Fatal(err)
+	}
+	msgs := []struct {
+		author, body string
+		at           int64
+		revID        string
+	}{
+		{"user", "first comment", now + 1, ""},
+		{"agent", "first reply", now + 2, revID},
+		{"user", "second comment", now + 3, ""},
+		{"agent", "second reply", now + 4, ""},
+	}
+	for _, m := range msgs {
+		if _, err := db.Exec(`INSERT INTO messages(id, thread_id, author, body, queue_item_id, revision_id, created_at) VALUES(?,?,?,?,?,?,?)`,
+			store.NewID("msg_"), th.ID, m.author, m.body, itemID, m.revID, m.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(),
+		chromedp.ExecPath(chrome),
+		chromedp.UserDataDir(t.TempDir()),
+		chromedp.Flag("headless", "new"),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.WindowSize(1400, 900),
+	)
+	defer cancelAlloc()
+	ctx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, 45*time.Second)
+	defer cancelTimeout()
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(tc.httpSrv.URL)); err != nil {
+		t.Fatal(err)
+	}
+	waitBrowser(t, ctx, "comment thread loaded", `document.getElementById('threads').textContent.includes('second reply')`, 10*time.Second)
+	waitBrowser(t, ctx, "document edit ordered after its reply", `(() => {
+		const card = document.querySelector('#threads .thread-card');
+		if (!card) return false;
+		const kids = [...card.querySelectorAll('.thread-body > .messages > *')];
+		const firstReply = kids.findIndex((e) => e.classList.contains('msg') && e.textContent.includes('first reply'));
+		const edit = kids.findIndex((e) => e.classList.contains('edit-card') && e.textContent.includes('Document edit: comment edit'));
+		const secondReply = kids.findIndex((e) => e.classList.contains('msg') && e.textContent.includes('second reply'));
+		return firstReply >= 0 && edit === firstReply + 1 && secondReply > edit;
+	})()`, 5*time.Second)
+}
+
 func TestBrowserAgentContextPanel(t *testing.T) {
 	chrome := findChrome()
 	if chrome == "" {
@@ -503,4 +696,354 @@ func TestBrowserAgentContextPanel(t *testing.T) {
 	// Escape closes the panel.
 	evalBool(t, ctx, `(() => { document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true})); return true; })()`)
 	waitBrowser(t, ctx, "agent panel closed", `document.getElementById('agent-panel').hidden`, 3*time.Second)
+}
+
+func TestBrowserSessionControls(t *testing.T) {
+	chrome := findChrome()
+	if chrome == "" {
+		t.Skip("no Chrome/Chromium available for browser test")
+	}
+	stub := newStubBackend()
+	tc := newServerTestWithBackend(t, "# Doc\n\nSession controls.\n", stub)
+	revs, _ := tc.mgr.ListRevisions(context.Background(), tc.sessionID)
+	if _, _, _, err := tc.store.CreateComment(tc.sessionID, `{"quote":"Doc"}`, "Archived comment", revs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	items, _ := tc.store.ListQueueItems(tc.sessionID)
+	for _, it := range items {
+		_ = tc.store.SetQueueFailed(it.ID, "parked for test")
+	}
+
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(),
+		chromedp.ExecPath(chrome),
+		chromedp.UserDataDir(t.TempDir()),
+		chromedp.Flag("headless", "new"),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.WindowSize(1400, 900),
+	)
+	defer cancelAlloc()
+	ctx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, 45*time.Second)
+	defer cancelTimeout()
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(tc.httpSrv.URL)); err != nil {
+		t.Fatal(err)
+	}
+	waitBrowser(t, ctx, "document loaded", `document.getElementById('document').textContent.includes('Session controls')`, 10*time.Second)
+	waitBrowser(t, ctx, "session controls on comments tab", `document.getElementById('tab-comments').classList.contains('active') && document.getElementById('session-select').offsetParent !== null && document.getElementById('clear-session-btn').offsetParent !== null && document.querySelectorAll('#session-select option').length === 1 && !document.getElementById('clear-session-btn').disabled`, 5*time.Second)
+	if !evalBool(t, ctx, `(() => { document.getElementById('tab-chat').click(); return true; })()`) {
+		t.Fatal("could not click chat tab")
+	}
+	waitBrowser(t, ctx, "session bar", `document.querySelectorAll('#session-select option').length === 1 && document.getElementById('session-select').selectedOptions[0].textContent.startsWith('Current') && document.getElementById('session-select').offsetParent !== null && document.getElementById('clear-session-btn').offsetParent !== null && !document.getElementById('clear-session-btn').disabled`, 5*time.Second)
+
+	if !evalBool(t, ctx, `(() => { document.getElementById('clear-session-btn').click(); return true; })()`) {
+		t.Fatal("could not click clear session")
+	}
+	waitBrowser(t, ctx, "clear confirmation", `!document.getElementById('modal').hidden && document.getElementById('modal-title').textContent === 'Clear session'`, 3*time.Second)
+	if !evalBool(t, ctx, `(() => { document.querySelector('#modal .modal-actions .btn.primary').click(); return true; })()`) {
+		t.Fatal("could not confirm clear session")
+	}
+	waitBrowser(t, ctx, "past session listed", `document.querySelectorAll('#session-select option').length === 2 && !!document.querySelector('#session-select optgroup[label="Past sessions"]') && document.getElementById('session-select').selectedOptions[0].textContent.startsWith('Current')`, 5*time.Second)
+	waitBrowser(t, ctx, "cleared session empty", `!document.getElementById('threads').textContent.includes('Archived comment') && document.getElementById('threads').textContent.includes('Select text') && document.getElementById('chat-messages').textContent.includes('Chat with the agent')`, 5*time.Second)
+
+	// Navigate to the past session from the Comments tab.
+	if !evalBool(t, ctx, `(() => { document.getElementById('tab-comments').click(); return true; })()`) {
+		t.Fatal("could not click comments tab")
+	}
+	waitBrowser(t, ctx, "comments tab session controls", `document.getElementById('tab-comments').classList.contains('active') && document.getElementById('session-select').offsetParent !== null && document.getElementById('clear-session-btn').offsetParent !== null`, 3*time.Second)
+	oldID := tc.sessionID
+	switchExpr := fmt.Sprintf(`(() => {
+		const sel = document.getElementById('session-select');
+		sel.value = %q;
+		sel.dispatchEvent(new Event('change', {bubbles: true}));
+		return true;
+	})()`, oldID)
+	if !evalBool(t, ctx, switchExpr) {
+		t.Fatal("could not select past session")
+	}
+	waitBrowser(t, ctx, "past session active from comments", fmt.Sprintf(`document.getElementById('tab-comments').classList.contains('active') && document.querySelector('#session-select option[value="%s"]').textContent.startsWith('Current') && document.getElementById('threads').textContent.includes('Archived comment')`, oldID), 5*time.Second)
+	if !evalBool(t, ctx, `(() => { document.getElementById('tab-chat').click(); return true; })()`) {
+		t.Fatal("could not return to chat tab")
+	}
+
+	// Enter still sends after switching sessions.
+	if !evalBool(t, ctx, `(() => {
+		const ta = document.getElementById('chat-input');
+		ta.focus();
+		ta.value = 'Enter sends this';
+		ta.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}));
+		return true;
+	})()`) {
+		t.Fatal("could not press Enter in chat")
+	}
+	waitBrowser(t, ctx, "enter sent chat", `[...document.querySelectorAll('#chat-messages .msg.user')].some((m) => m.textContent.includes('Enter sends this')) && document.getElementById('chat-input').value === ''`, 5*time.Second)
+}
+
+func TestBrowserRailResize(t *testing.T) {
+	chrome := findChrome()
+	if chrome == "" {
+		t.Skip("no Chrome/Chromium available for browser test")
+	}
+	stub := newStubBackend()
+	tc := newServerTestWithBackend(t, "# Doc\n\nResize rail.\n", stub)
+
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(),
+		chromedp.ExecPath(chrome),
+		chromedp.UserDataDir(t.TempDir()),
+		chromedp.Flag("headless", "new"),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.WindowSize(1400, 900),
+	)
+	defer cancelAlloc()
+	ctx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, 45*time.Second)
+	defer cancelTimeout()
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(tc.httpSrv.URL)); err != nil {
+		t.Fatal(err)
+	}
+	waitBrowser(t, ctx, "document loaded", `document.getElementById('document').textContent.includes('Resize rail')`, 10*time.Second)
+	waitBrowser(t, ctx, "resizer visible", `document.getElementById('rail-resizer').offsetParent !== null`, 5*time.Second)
+
+	if !evalBool(t, ctx, `(() => {
+		const r = document.getElementById('rail-resizer');
+		const rail = document.getElementById('rail');
+		const right = rail.getBoundingClientRect().right;
+		r.dispatchEvent(new PointerEvent('pointerdown', {pointerId: 1, button: 0, clientX: right - 392, bubbles: true, cancelable: true}));
+		r.dispatchEvent(new PointerEvent('pointermove', {pointerId: 1, clientX: right - 520, bubbles: true}));
+		r.dispatchEvent(new PointerEvent('pointerup', {pointerId: 1, clientX: right - 520, bubbles: true}));
+		return true;
+	})()`) {
+		t.Fatal("could not drag rail resizer")
+	}
+	waitBrowser(t, ctx, "rail dragged", `Math.round(document.getElementById('rail').getBoundingClientRect().width) === 520 && localStorage.getItem('trees-rail-width') === '520'`, 5*time.Second)
+
+	if !evalBool(t, ctx, `(() => {
+		const r = document.getElementById('rail-resizer');
+		r.focus();
+		r.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowLeft', bubbles: true, cancelable: true}));
+		return true;
+	})()`) {
+		t.Fatal("could not resize rail with keyboard")
+	}
+	waitBrowser(t, ctx, "rail keyboard resized", `Math.round(document.getElementById('rail').getBoundingClientRect().width) === 536 && localStorage.getItem('trees-rail-width') === '536'`, 5*time.Second)
+
+	if !evalBool(t, ctx, `(() => { document.getElementById('tab-chat').click(); return true; })()`) {
+		t.Fatal("could not click chat tab")
+	}
+	waitBrowser(t, ctx, "resizer on chat tab", `document.getElementById('tab-chat').classList.contains('active') && document.getElementById('rail-resizer').offsetParent !== null`, 3*time.Second)
+
+	if _, err := chromedp.Run(ctx, chromedp.Reload()); err != nil {
+		t.Fatal(err)
+	}
+	waitBrowser(t, ctx, "rail width persisted", `document.getElementById('document').textContent.includes('Resize rail') && Math.round(document.getElementById('rail').getBoundingClientRect().width) === 536`, 10*time.Second)
+}
+
+func TestBrowserCommentDraftHighlightAndReplyEnter(t *testing.T) {
+	chrome := findChrome()
+	if chrome == "" {
+		t.Skip("no Chrome/Chromium available for browser test")
+	}
+	stub := newStubBackend()
+	tc := newServerTestWithBackend(t, "# Doc\n\nDraft target and reply target.\n", stub)
+	if _, err := tc.mgr.CreateComment(context.Background(), tc.sessionID, session.Selection{Start: 0, End: 4}, "Existing comment"); err != nil {
+		t.Fatal(err)
+	}
+	items, _ := tc.store.ListQueueItems(tc.sessionID)
+	for _, it := range items {
+		_ = tc.store.SetQueueFailed(it.ID, "parked for test")
+	}
+
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(),
+		chromedp.ExecPath(chrome),
+		chromedp.UserDataDir(t.TempDir()),
+		chromedp.Flag("headless", "new"),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.WindowSize(1400, 900),
+	)
+	defer cancelAlloc()
+	ctx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, 45*time.Second)
+	defer cancelTimeout()
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(tc.httpSrv.URL)); err != nil {
+		t.Fatal(err)
+	}
+	waitBrowser(t, ctx, "document loaded", `document.getElementById('document').textContent.includes('Draft target')`, 10*time.Second)
+
+	selectText := func(text string) string {
+		return fmt.Sprintf(`(() => {
+			const root = document.getElementById('document');
+			const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+			let node = null;
+			while ((node = walker.nextNode())) {
+				if (node.nodeValue.includes(%q)) break;
+				node = null;
+			}
+			if (!node) return false;
+			const start = node.nodeValue.indexOf(%q);
+			const range = document.createRange();
+			range.setStart(node, start);
+			range.setEnd(node, start + %d);
+			const sel = window.getSelection();
+			sel.removeAllRanges();
+			sel.addRange(range);
+			root.dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
+			return true;
+		})()`, text, text, len(text))
+	}
+	if !evalBool(t, ctx, selectText("Draft target")) {
+		t.Fatal("could not select draft text")
+	}
+	waitBrowser(t, ctx, "comment action visible", `!document.getElementById('selection-popover').hidden && document.querySelector('#selection-popover .btn.primary')?.textContent === 'Comment'`, 5*time.Second)
+	if !evalBool(t, ctx, `(() => { document.querySelector('#selection-popover .btn.primary').click(); return true; })()`) {
+		t.Fatal("could not open comment form")
+	}
+	waitBrowser(t, ctx, "draft highlight while composing", `!!document.querySelector('#selection-popover textarea') && window.CSS?.highlights?.has('trees-draft') === true && document.querySelector('#selection-popover .comment-hint')?.textContent.includes('Enter sends')`, 5*time.Second)
+
+	if !evalBool(t, ctx, `(() => {
+		const ta = document.querySelector('#selection-popover textarea');
+		ta.focus();
+		ta.value = 'Saved draft text';
+		ta.dispatchEvent(new Event('input', {bubbles: true}));
+		return true;
+	})()`) {
+		t.Fatal("could not type draft")
+	}
+	waitBrowser(t, ctx, "draft highlight while typing", `window.CSS?.highlights?.has('trees-draft') === true`, 5*time.Second)
+	waitForTest(t, 3*time.Second, "draft saved in store", func() bool {
+		drafts, _ := tc.store.ListCommentDrafts(tc.sessionID)
+		return len(drafts) == 1 && drafts[0].Text == "Saved draft text"
+	})
+	if !evalBool(t, ctx, `(() => { [...document.querySelectorAll('#selection-popover .btn')].find((b) => b.textContent === 'Cancel').click(); return true; })()`) {
+		t.Fatal("could not cancel draft")
+	}
+	waitBrowser(t, ctx, "draft saved after cancel", `document.getElementById('selection-popover').hidden && window.CSS?.highlights?.has('trees-draft') === false && Array.from(window.CSS?.highlights?.keys?.() || []).some((k) => String(k).startsWith('trees-draft'))`, 5*time.Second)
+	waitForTest(t, 3*time.Second, "cancelled draft stored", func() bool {
+		drafts, _ := tc.store.ListCommentDrafts(tc.sessionID)
+		return len(drafts) == 1 && drafts[0].Text == "Saved draft text"
+	})
+
+	if _, err := chromedp.Run(ctx, chromedp.Reload()); err != nil {
+		t.Fatal(err)
+	}
+	waitBrowser(t, ctx, "saved draft projected after reload", `document.getElementById('document').textContent.includes('Draft target') && Array.from(window.CSS?.highlights?.keys?.() || []).some((k) => String(k).startsWith('trees-draft'))`, 10*time.Second)
+	if !evalBool(t, ctx, `(() => {
+		const root = document.getElementById('document');
+		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+		let node = null;
+		while ((node = walker.nextNode())) {
+			if (node.nodeValue.includes('Draft target')) break;
+			node = null;
+		}
+		if (!node) return false;
+		const start = node.nodeValue.indexOf('Draft target');
+		const range = document.createRange();
+		range.setStart(node, start);
+		range.setEnd(node, start + 'Draft target'.length);
+		const rect = range.getBoundingClientRect();
+		const opts = {bubbles: true, clientX: rect.left + 2, clientY: rect.top + rect.height / 2};
+		root.dispatchEvent(new MouseEvent('mousedown', opts));
+		root.dispatchEvent(new MouseEvent('mouseup', opts));
+		root.dispatchEvent(new MouseEvent('click', opts));
+		return true;
+	})()`) {
+		t.Fatal("could not click saved draft highlight")
+	}
+	waitBrowser(t, ctx, "draft restored by clicking highlight", `document.querySelector('#selection-popover textarea')?.value === 'Saved draft text' && window.CSS?.highlights?.has('trees-draft') === true`, 5*time.Second)
+	time.Sleep(100 * time.Millisecond)
+	if !evalBool(t, ctx, `!document.getElementById('selection-popover').hidden && document.querySelector('#selection-popover textarea')?.value === 'Saved draft text' && window.CSS?.highlights?.has('trees-draft') === true`) {
+		t.Fatal("draft form disappeared after clicking saved draft highlight")
+	}
+	if !evalBool(t, ctx, `(() => {
+		const ta = document.querySelector('#selection-popover textarea');
+		ta.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}));
+		return true;
+	})()`) {
+		t.Fatal("could not submit restored draft with Enter")
+	}
+	waitBrowser(t, ctx, "draft cleared after submit", `document.getElementById('selection-popover').hidden && !Array.from(window.CSS?.highlights?.keys?.() || []).some((k) => String(k).startsWith('trees-draft')) && document.getElementById('threads').textContent.includes('Saved draft text')`, 5*time.Second)
+	waitForTest(t, 3*time.Second, "submitted draft deleted", func() bool {
+		drafts, _ := tc.store.ListCommentDrafts(tc.sessionID)
+		return len(drafts) == 0
+	})
+
+	if !evalBool(t, ctx, selectText("Draft target")) {
+		t.Fatal("could not select text for discard")
+	}
+	waitBrowser(t, ctx, "comment action visible for discard", `!document.getElementById('selection-popover').hidden && document.querySelector('#selection-popover .btn.primary')?.textContent === 'Comment'`, 5*time.Second)
+	if !evalBool(t, ctx, `(() => {
+		document.querySelector('#selection-popover .btn.primary').click();
+		const ta = document.querySelector('#selection-popover textarea');
+		ta.value = 'Discard this draft';
+		ta.dispatchEvent(new Event('input', {bubbles: true}));
+		[...document.querySelectorAll('#selection-popover .btn')].find((b) => b.textContent === 'Discard').click();
+		return true;
+	})()`) {
+		t.Fatal("could not discard draft")
+	}
+	waitBrowser(t, ctx, "draft discard clears highlight and storage", `document.getElementById('selection-popover').hidden && !Array.from(window.CSS?.highlights?.keys?.() || []).some((k) => String(k).startsWith('trees-draft'))`, 5*time.Second)
+	waitForTest(t, 3*time.Second, "discarded draft deleted", func() bool {
+		drafts, _ := tc.store.ListCommentDrafts(tc.sessionID)
+		return len(drafts) == 0
+	})
+
+}
+
+func TestBrowserReplyEnter(t *testing.T) {
+	chrome := findChrome()
+	if chrome == "" {
+		t.Skip("no Chrome/Chromium available for browser test")
+	}
+	stub := newStubBackend()
+	tc := newServerTestWithBackend(t, "# Doc\n\nReply target.\n", stub)
+	if _, err := tc.mgr.CreateComment(context.Background(), tc.sessionID, session.Selection{Start: 0, End: 4}, "Existing comment"); err != nil {
+		t.Fatal(err)
+	}
+	items, _ := tc.store.ListQueueItems(tc.sessionID)
+	for _, it := range items {
+		_ = tc.store.SetQueueFailed(it.ID, "parked for test")
+	}
+
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(),
+		chromedp.ExecPath(chrome),
+		chromedp.UserDataDir(t.TempDir()),
+		chromedp.Flag("headless", "new"),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.WindowSize(1400, 900),
+	)
+	defer cancelAlloc()
+	ctx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, 45*time.Second)
+	defer cancelTimeout()
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(tc.httpSrv.URL)); err != nil {
+		t.Fatal(err)
+	}
+	waitBrowser(t, ctx, "reply form visible", `!!document.querySelector('.thread-card .reply-form textarea') && document.querySelector('.thread-card .reply-form .comment-hint')?.textContent.includes('Enter sends')`, 10*time.Second)
+
+	if !evalBool(t, ctx, `(() => {
+		const ta = document.querySelector('.thread-card .reply-form textarea');
+		ta.focus();
+		ta.value = 'Line one';
+		ta.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', shiftKey: true, bubbles: true, cancelable: true}));
+		return true;
+	})()`) {
+		t.Fatal("could not press Shift+Enter in reply form")
+	}
+	time.Sleep(150 * time.Millisecond)
+	if !evalBool(t, ctx, `(() => ![...document.querySelectorAll('.thread-card .msg.user')].some((m) => m.textContent.includes('Line one')) && document.querySelector('.thread-card .reply-form textarea')?.value === 'Line one')()`) {
+		t.Fatal("Shift+Enter submitted the reply instead of keeping it in the textarea")
+	}
+	if !evalBool(t, ctx, `(() => {
+		document.querySelector('.thread-card .reply-form textarea').dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}));
+		return true;
+	})()`) {
+		t.Fatal("could not press Enter in reply form")
+	}
+	waitBrowser(t, ctx, "reply sent with Enter", `[...document.querySelectorAll('.thread-card .msg.user')].some((m) => m.textContent.includes('Line one')) && !document.querySelector('.thread-card .reply-form textarea')?.value`, 5*time.Second)
 }

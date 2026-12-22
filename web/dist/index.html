@@ -66,9 +66,9 @@
         <button id="restore-btn" class="btn">Restore</button>
       </div>
       <button id="theme-toggle" class="icon-btn" title="Toggle dark mode" aria-label="Toggle dark mode"></button>
-      <button id="rail-toggle" class="btn rail-toggle" title="Toggle comments" aria-label="Toggle comments" aria-expanded="true">
+      <button id="rail-toggle" class="btn rail-toggle" title="Toggle review sidebar" aria-label="Toggle review sidebar" aria-expanded="true">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4V5Z"/></svg>
-        <span>Comments</span>
+        <span>Review</span>
         <span id="rail-toggle-count" class="badge muted"></span>
       </button>
     </header>
@@ -83,17 +83,37 @@
         <article id="document" class="markdown-body"></article>
       </main>
       <aside id="rail" class="comment-rail">
-        <div class="pane-header">
-          <span>Comments</span>
+        <div id="rail-resizer" class="rail-resizer" role="separator" aria-orientation="vertical" aria-label="Resize review sidebar" tabindex="0"></div>
+        <div class="pane-header rail-tabs">
+          <div class="rail-tab-list" role="tablist" aria-label="Review sidebar">
+            <button id="tab-comments" class="rail-tab active" type="button" role="tab" aria-selected="true" aria-controls="comments-pane">Comments</button>
+            <button id="tab-chat" class="rail-tab" type="button" role="tab" aria-selected="false" aria-controls="chat-pane">Chat</button>
+          </div>
           <div class="rail-header-actions">
             <span id="thread-count" class="badge muted"></span>
-            <button id="rail-close" class="icon-btn small" title="Close comments" aria-label="Close comments">
+            <button id="rail-close" class="icon-btn small" title="Close sidebar" aria-label="Close sidebar">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
             </button>
           </div>
         </div>
-        <div class="rail-hint">Highlights mark comments. Click a highlighted passage to open its thread.</div>
-        <div id="threads" class="threads"></div>
+        <div class="rail-session-bar">
+          <select id="session-select" aria-label="Review session"></select>
+          <button id="clear-session-btn" class="btn rail-clear-btn" type="button">Clear session</button>
+        </div>
+        <div id="comments-pane" class="rail-pane" role="tabpanel" aria-labelledby="tab-comments">
+          <div class="rail-hint">Highlights mark comments. Click a highlighted passage to open its thread.</div>
+          <div id="threads" class="threads"></div>
+        </div>
+        <div id="chat-pane" class="rail-pane" role="tabpanel" aria-labelledby="tab-chat" hidden>
+          <div id="chat-messages" class="threads chat-messages"></div>
+          <form id="chat-form" class="chat-composer">
+            <textarea id="chat-input" placeholder="Ask the agent about this document…"></textarea>
+            <div class="chat-composer-row">
+              <span class="chat-hint">Enter sends · Shift+Enter newline</span>
+              <button id="chat-send" class="btn primary" type="submit">Send</button>
+            </div>
+          </form>
+        </div>
       </aside>
     </div>
   </div>

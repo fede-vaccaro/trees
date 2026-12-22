@@ -287,6 +287,38 @@ func TestThreadsAPIRevisionsAndSSE(t *testing.T) {
 	}
 }
 
+func TestChatAPI(t *testing.T) {
+	tc := newServerTest(t, "# Doc\n\nHello chat.\n")
+	resp, body := tc.do("GET", "/api/sessions/"+tc.sessionID+"/chat", nil, false)
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET chat status = %d: %s", resp.StatusCode, body)
+	}
+	view := decode[session.ThreadView](t, body)
+	if view.SessionID != tc.sessionID || len(view.Messages) != 0 {
+		t.Fatalf("empty chat view = %+v", view)
+	}
+	resp, _ = tc.do("POST", "/api/sessions/"+tc.sessionID+"/chat", map[string]any{"message": "hi"}, false)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("POST chat without token status = %d", resp.StatusCode)
+	}
+	resp, _ = tc.do("POST", "/api/sessions/"+tc.sessionID+"/chat", map[string]any{"message": "  "}, true)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("POST empty chat status = %d", resp.StatusCode)
+	}
+	resp, body = tc.do("POST", "/api/sessions/"+tc.sessionID+"/chat", map[string]any{"message": "Explain this"}, true)
+	if resp.StatusCode != 200 {
+		t.Fatalf("POST chat status = %d: %s", resp.StatusCode, body)
+	}
+	view = decode[session.ThreadView](t, body)
+	if len(view.Messages) != 1 || view.Messages[0].Body != "Explain this" || len(view.QueueItems) != 1 {
+		t.Fatalf("chat view after post = %+v", view)
+	}
+	threads, err := tc.mgr.ListThreads(context.Background(), tc.sessionID)
+	if err != nil || len(threads) != 0 {
+		t.Errorf("chat leaked into comment threads: %+v %v", threads, err)
+	}
+}
+
 func TestAssetsRestrictedToRepos(t *testing.T) {
 	content := "![pic](img/pic.png)\n\n[local](notes/a.md)\n"
 	tc := newServerTest(t, content)
@@ -339,5 +371,146 @@ func TestAssetsRestrictedToRepos(t *testing.T) {
 		if resp.StatusCode == 200 {
 			t.Error("symlink escape was served")
 		}
+	}
+}
+
+func TestSessionHistoryClearActivateAPI(t *testing.T) {
+	tc := newServerTest(t, "# Doc\n\nHello history.\n")
+	revs, _ := tc.mgr.ListRevisions(context.Background(), tc.sessionID)
+	if _, _, _, err := tc.store.CreateComment(tc.sessionID, `{"quote":"Doc"}`, "old comment", revs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	items, _ := tc.store.ListQueueItems(tc.sessionID)
+	for _, it := range items {
+		_ = tc.store.SetQueueFailed(it.ID, "test parked")
+	}
+
+	resp, body := tc.do("GET", "/api/sessions/"+tc.sessionID+"/history", nil, false)
+	if resp.StatusCode != 200 {
+		t.Fatalf("history status=%d body=%s", resp.StatusCode, body)
+	}
+	hist := decode[struct{ Sessions []store.SessionSummary }](t, body)
+	if len(hist.Sessions) != 1 || !hist.Sessions[0].Active || hist.Sessions[0].CommentCount != 1 {
+		t.Fatalf("initial history = %+v", hist.Sessions)
+	}
+
+	resp, _ = tc.do("POST", "/api/sessions/"+tc.sessionID+"/clear", map[string]any{}, false)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("clear without cookie status=%d", resp.StatusCode)
+	}
+	resp, body = tc.do("POST", "/api/sessions/"+tc.sessionID+"/clear", map[string]any{}, true)
+	if resp.StatusCode != 200 {
+		t.Fatalf("clear status=%d body=%s", resp.StatusCode, body)
+	}
+	opened := decode[struct {
+		Session store.Session `json:"session"`
+	}](t, body)
+	newID := opened.Session.ID
+	if newID == tc.sessionID || !opened.Session.ArchivedAt.IsZero() {
+		t.Fatalf("cleared session response = %+v", opened.Session)
+	}
+	resp, body = tc.do("GET", "/api/session", nil, false)
+	if resp.StatusCode != 200 {
+		t.Fatalf("current session status=%d body=%s", resp.StatusCode, body)
+	}
+	current := decode[struct {
+		Session store.Session `json:"session"`
+	}](t, body)
+	if current.Session.ID != newID {
+		t.Errorf("current session after clear = %q, want %q", current.Session.ID, newID)
+	}
+	resp, body = tc.do("GET", "/api/sessions/"+newID+"/history", nil, false)
+	hist = decode[struct{ Sessions []store.SessionSummary }](t, body)
+	activeID := ""
+	for _, s := range hist.Sessions {
+		if s.Active {
+			activeID = s.ID
+		}
+	}
+	if len(hist.Sessions) != 2 || activeID != newID {
+		t.Errorf("history after clear = %+v", hist.Sessions)
+	}
+
+	resp, _ = tc.do("POST", "/api/sessions/"+tc.sessionID+"/activate", map[string]any{}, false)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("activate without cookie status=%d", resp.StatusCode)
+	}
+	resp, body = tc.do("POST", "/api/sessions/"+tc.sessionID+"/activate", map[string]any{}, true)
+	if resp.StatusCode != 200 {
+		t.Fatalf("activate status=%d body=%s", resp.StatusCode, body)
+	}
+	activated := decode[struct {
+		Session store.Session `json:"session"`
+	}](t, body)
+	if activated.Session.ID != tc.sessionID {
+		t.Errorf("activated session = %+v", activated.Session)
+	}
+	resp, body = tc.do("GET", "/api/session", nil, false)
+	current = decode[struct {
+		Session store.Session `json:"session"`
+	}](t, body)
+	if current.Session.ID != tc.sessionID {
+		t.Errorf("current session after activate = %q", current.Session.ID)
+	}
+	// Archived sessions reject mutations.
+	resp, body = tc.do("POST", "/api/sessions/"+newID+"/chat", map[string]any{"message": "nope"}, true)
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("chat on archived session status=%d body=%s", resp.StatusCode, body)
+	}
+}
+
+func TestSessionDraftsAPI(t *testing.T) {
+	tc := newServerTest(t, "# Doc\n\nDraft target.\n")
+	resp, body := tc.do("GET", "/api/sessions/"+tc.sessionID+"/drafts", nil, false)
+	if resp.StatusCode != 200 {
+		t.Fatalf("get drafts status=%d body=%s", resp.StatusCode, body)
+	}
+	list := decode[struct{ Drafts []store.CommentDraft }](t, body)
+	if len(list.Drafts) != 0 {
+		t.Fatalf("initial drafts = %+v", list.Drafts)
+	}
+	resp, _ = tc.do("PUT", "/api/sessions/"+tc.sessionID+"/drafts", map[string]any{"start": 0, "end": 4, "text": "hello"}, false)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("save draft without cookie status=%d", resp.StatusCode)
+	}
+	resp, body = tc.do("PUT", "/api/sessions/"+tc.sessionID+"/drafts", map[string]any{"start": 0, "end": 4, "text": "hello"}, true)
+	if resp.StatusCode != 200 {
+		t.Fatalf("save draft status=%d body=%s", resp.StatusCode, body)
+	}
+	list = decode[struct{ Drafts []store.CommentDraft }](t, body)
+	if len(list.Drafts) != 1 || list.Drafts[0].Start != 0 || list.Drafts[0].End != 4 || list.Drafts[0].Text != "hello" {
+		t.Fatalf("saved drafts = %+v", list.Drafts)
+	}
+	resp, body = tc.do("PUT", "/api/sessions/"+tc.sessionID+"/drafts", map[string]any{"start": 0, "end": 4, "text": "  "}, true)
+	if resp.StatusCode != 200 {
+		t.Fatalf("clear draft status=%d body=%s", resp.StatusCode, body)
+	}
+	list = decode[struct{ Drafts []store.CommentDraft }](t, body)
+	if len(list.Drafts) != 0 {
+		t.Fatalf("drafts after empty text = %+v", list.Drafts)
+	}
+	resp, _ = tc.do("PUT", "/api/sessions/"+tc.sessionID+"/drafts", map[string]any{"start": 0, "end": 4, "text": "again"}, true)
+	if resp.StatusCode != 200 {
+		t.Fatalf("save draft again status=%d", resp.StatusCode)
+	}
+	resp, _ = tc.do("DELETE", "/api/sessions/"+tc.sessionID+"/drafts?start=0&end=4", nil, false)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("delete draft without cookie status=%d", resp.StatusCode)
+	}
+	resp, body = tc.do("DELETE", "/api/sessions/"+tc.sessionID+"/drafts?start=0&end=4", nil, true)
+	if resp.StatusCode != 200 {
+		t.Fatalf("delete draft status=%d body=%s", resp.StatusCode, body)
+	}
+	list = decode[struct{ Drafts []store.CommentDraft }](t, body)
+	if len(list.Drafts) != 0 {
+		t.Fatalf("drafts after delete = %+v", list.Drafts)
+	}
+	// Archived sessions reject draft mutations.
+	if _, err := tc.mgr.ClearSession(context.Background(), tc.sessionID); err != nil {
+		t.Fatal(err)
+	}
+	resp, _ = tc.do("PUT", "/api/sessions/"+tc.sessionID+"/drafts", map[string]any{"start": 0, "end": 4, "text": "archived"}, true)
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("save draft on archived session status=%d", resp.StatusCode)
 	}
 }

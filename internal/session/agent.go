@@ -76,8 +76,8 @@ func (m *Manager) AgentState(ctx context.Context, sessionID string) (*AgentView,
 		view.Current = &c
 	}
 
-	if sess.OpenCodeSessionID != "" {
-		if usage, uerr := m.backend.ContextUsage(ctx, sessionID, sess.OpenCodeSessionID); uerr == nil && usage != nil {
+	if sess.AgentSessionID != "" {
+		if usage, uerr := m.backend.ContextUsage(ctx, sessionID, sess.AgentSessionID); uerr == nil && usage != nil {
 			view.Context = usage
 		}
 	}
@@ -89,7 +89,7 @@ func (m *Manager) AgentState(ctx context.Context, sessionID string) (*AgentView,
 		view.Context = &AgentContextUsage{Available: false, Max: modelLimit}
 	}
 
-	view.CanCompact = view.Available && !view.Busy && !view.Compacting && sess.OpenCodeSessionID != ""
+	view.CanCompact = view.Available && !view.Busy && !view.Compacting && sess.AgentSessionID != ""
 	switch {
 	case !view.Available:
 		view.CompactReason = "Agent is not configured"
@@ -97,7 +97,7 @@ func (m *Manager) AgentState(ctx context.Context, sessionID string) (*AgentView,
 		view.CompactReason = "Wait for the agent to finish its current work"
 	case view.Compacting:
 		view.CompactReason = "Compaction is already running"
-	case sess.OpenCodeSessionID == "":
+	case sess.AgentSessionID == "":
 		view.CompactReason = "Start a conversation before compacting"
 	}
 	return view, nil
@@ -147,12 +147,12 @@ func (m *Manager) SelectModel(ctx context.Context, sessionID string, sel ModelSe
 		return nil, err
 	}
 	title := filepath.Base(sess.DocumentPath)
-	ocID, err := m.backend.EnsureSession(ctx, sessionID, sess.OpenCodeSessionID, title)
+	ocID, err := m.backend.EnsureSession(ctx, sessionID, sess.AgentSessionID, title)
 	if err != nil {
 		return nil, err
 	}
-	if ocID != "" && ocID != sess.OpenCodeSessionID {
-		if err := m.store.SetOpenCodeSessionID(sessionID, ocID); err != nil {
+	if ocID != "" && ocID != sess.AgentSessionID {
+		if err := m.store.SetAgentSessionID(sessionID, ocID); err != nil {
 			return nil, err
 		}
 	}
@@ -230,13 +230,13 @@ func (m *Manager) CompactSession(ctx context.Context, sessionID string) (*AgentV
 		rs.clearCompacting(err.Error())
 		return nil, err
 	}
-	if ocID != "" && sess.OpenCodeSessionID != ocID {
-		_ = m.store.SetOpenCodeSessionID(sess.ID, ocID)
-		sess.OpenCodeSessionID = ocID
+	if ocID != "" && sess.AgentSessionID != ocID {
+		_ = m.store.SetAgentSessionID(sess.ID, ocID)
+		sess.AgentSessionID = ocID
 	}
 	if ocID == "" {
-		rs.clearCompacting("session has no OpenCode session")
-		return nil, errors.New("session has no OpenCode session")
+		rs.clearCompacting("session has no agent session")
+		return nil, errors.New("session has no agent session")
 	}
 	baseline, _ := m.backend.ContextUsage(ctx, sessionID, ocID)
 	if err := m.backend.Compact(ctx, sessionID, ocID); err != nil {
@@ -353,7 +353,7 @@ func (rs *runtimeSession) promptHistory(ctx context.Context, item *store.QueueIt
 	}
 	var completed []store.QueueItem
 	for _, qi := range allItems {
-		if qi.ThreadID != th.ID || qi.State != "done" || qi.OpenCodeMessageID == "" {
+		if qi.ThreadID != th.ID || qi.State != "done" || qi.AgentMessageID == "" {
 			continue
 		}
 		completed = append(completed, qi)
@@ -383,12 +383,12 @@ func (rs *runtimeSession) promptHistory(ctx context.Context, item *store.QueueIt
 			if qi.HistoryIncluded {
 				latestRestored = qi
 			}
-			if !active[qi.OpenCodeMessageID] {
+			if !active[qi.AgentMessageID] {
 				allPresent = false
 			}
 		}
 		if latestRestored != nil {
-			restore = !active[latestRestored.OpenCodeMessageID]
+			restore = !active[latestRestored.AgentMessageID]
 		} else {
 			restore = !allPresent
 		}

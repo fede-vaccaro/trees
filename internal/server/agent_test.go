@@ -210,7 +210,7 @@ func newServerTestWithBackend(t *testing.T, content string, backend session.Agen
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetOpenCodeSessionID(sess.ID, "ses_stub"); err != nil {
+	if err := st.SetAgentSessionID(sess.ID, "ses_stub"); err != nil {
 		t.Fatal(err)
 	}
 	token := "testtoken"
@@ -475,7 +475,7 @@ func TestBrowserChatDocumentEditTimelineOrder(t *testing.T) {
 		revID, tc.sessionID, base.ID, base.ContentHash, "agent", itemID, "", "first edit", now+1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, result_revision_id, opencode_message_id, created_at, updated_at, started_at, completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+	if _, err := db.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, result_revision_id, agent_message_id, created_at, updated_at, started_at, completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
 		itemID, tc.sessionID, chatID, "first question", "done", base.ID, revID, "msg_stub", now+1, now+2, now+1, now+2); err != nil {
 		t.Fatal(err)
 	}
@@ -548,7 +548,7 @@ func TestBrowserCommentDocumentEditTimelineOrder(t *testing.T) {
 		revID, tc.sessionID, base.ID, base.ContentHash, "agent", itemID, "", "comment edit", now+1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, result_revision_id, opencode_message_id, created_at, updated_at, started_at, completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+	if _, err := db.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, result_revision_id, agent_message_id, created_at, updated_at, started_at, completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
 		itemID, tc.sessionID, th.ID, "first comment", "done", base.ID, revID, "msg_stub", now+1, now+2, now+1, now+2); err != nil {
 		t.Fatal(err)
 	}

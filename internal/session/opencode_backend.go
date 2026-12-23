@@ -175,7 +175,7 @@ func (b *ManagedBackend) EnsureSession(ctx context.Context, reviewSessionID, exi
 			return "", err
 		}
 		if s.ID != existingOCSessionID {
-			_ = b.store.SetOpenCodeSessionID(reviewSessionID, s.ID)
+			_ = b.store.SetAgentSessionID(reviewSessionID, s.ID)
 		}
 		return s.ID, nil
 	}
@@ -185,7 +185,7 @@ func (b *ManagedBackend) EnsureSession(ctx context.Context, reviewSessionID, exi
 	if err != nil {
 		return "", err
 	}
-	if err := b.store.SetOpenCodeSessionID(reviewSessionID, s.ID); err != nil {
+	if err := b.store.SetAgentSessionID(reviewSessionID, s.ID); err != nil {
 		return "", err
 	}
 	return s.ID, nil

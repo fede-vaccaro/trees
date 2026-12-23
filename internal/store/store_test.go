@@ -53,11 +53,11 @@ func TestSessionReposAndTransactions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	sess, err := s.GetOrCreateSession("/repo/doc.md", "/repo")
+	sess, err := s.GetOrCreateSession("/repo/doc.md", "/repo", "opencode")
 	if err != nil {
 		t.Fatal(err)
 	}
-	same, err := s.GetOrCreateSession("/repo/doc.md", "/repo")
+	same, err := s.GetOrCreateSession("/repo/doc.md", "/repo", "opencode")
 	if err != nil || same.ID != sess.ID {
 		t.Fatalf("session not reused: %+v %v", same, err)
 	}
@@ -81,8 +81,8 @@ func TestSessionReposAndTransactions(t *testing.T) {
 	if th.Status != "open" || msg.Author != "user" || item.State != "queued" {
 		t.Fatalf("created = %+v %+v %+v", th, msg, item)
 	}
-	if !strings.HasPrefix(item.OpenCodeMessageID, "msg_") {
-		t.Errorf("stable message id = %q", item.OpenCodeMessageID)
+	if !strings.HasPrefix(item.AgentMessageID, "msg_") {
+		t.Errorf("stable message id = %q", item.AgentMessageID)
 	}
 	// Follow-up in same thread creates another queue item.
 	msg2, item2, err := s.AddReply(th.ID, "follow up", "", "", false)
@@ -94,14 +94,14 @@ func TestSessionReposAndTransactions(t *testing.T) {
 	}
 
 	// Only one active item per session.
-	running, err := s.StartQueueRun(item.ID, rev.ID, item.OpenCodeMessageID)
+	running, err := s.StartQueueRun(item.ID, rev.ID, item.AgentMessageID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if running.State != "running" || running.BaseRevisionID != rev.ID || running.OpenCodeMessageID != item.OpenCodeMessageID {
+	if running.State != "running" || running.BaseRevisionID != rev.ID || running.AgentMessageID != item.AgentMessageID {
 		t.Fatalf("running item = %+v", running)
 	}
-	if _, err := s.StartQueueRun(item2.ID, rev.ID, item2.OpenCodeMessageID); !errors.Is(err, ErrActiveItem) {
+	if _, err := s.StartQueueRun(item2.ID, rev.ID, item2.AgentMessageID); !errors.Is(err, ErrActiveItem) {
 		t.Fatalf("second active item err = %v, want ErrActiveItem", err)
 	}
 
@@ -159,21 +159,21 @@ func TestSessionReposAndTransactions(t *testing.T) {
 	}
 
 	// Now item2 can run, then fail and retry with the same message id.
-	if _, err := s.StartQueueRun(item2.ID, rev.ID, item2.OpenCodeMessageID); err != nil {
+	if _, err := s.StartQueueRun(item2.ID, rev.ID, item2.AgentMessageID); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SetQueueFailed(item2.ID, "boom"); err != nil {
 		t.Fatal(err)
 	}
 	failed, _ := s.GetQueueItem(item2.ID)
-	if failed.State != "failed" || failed.OpenCodeMessageID != item2.OpenCodeMessageID || failed.Error != "boom" {
+	if failed.State != "failed" || failed.AgentMessageID != item2.AgentMessageID || failed.Error != "boom" {
 		t.Fatalf("failed item = %+v", failed)
 	}
 	if err := s.RetryQueueItem(item2.ID); err != nil {
 		t.Fatal(err)
 	}
 	retried, _ := s.GetQueueItem(item2.ID)
-	if retried.State != "queued" || retried.OpenCodeMessageID != item2.OpenCodeMessageID || retried.Error != "" {
+	if retried.State != "queued" || retried.AgentMessageID != item2.AgentMessageID || retried.Error != "" {
 		t.Fatalf("retried item = %+v", retried)
 	}
 	// Editing a comment updates the linked user message.
@@ -192,7 +192,7 @@ func TestAgentSettingsAndHistoryFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	sess, err := s.GetOrCreateSession("/repo/doc.md", "/repo")
+	sess, err := s.GetOrCreateSession("/repo/doc.md", "/repo", "opencode")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,9 +223,13 @@ func TestAgentSettingsAndHistoryFlag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	running, err := s.StartQueueRunWithHistory(item.ID, rev.ID, item.OpenCodeMessageID, true)
-	if err != nil || !running.HistoryIncluded {
+	running, err := s.StartQueueRunWithHistory(item.ID, rev.ID, item.AgentMessageID, true, "full prompt")
+	if err != nil || !running.HistoryIncluded || running.AgentPrompt != "full prompt" {
 		t.Fatalf("running with history = %+v %v", running, err)
+	}
+	byMsg, err := s.GetQueueItemByAgentMessageID(sess.ID, item.AgentMessageID)
+	if err != nil || byMsg.ID != item.ID {
+		t.Fatalf("queue item by agent message id = %+v %v", byMsg, err)
 	}
 	if err := s.SetQueueFailed(item.ID, "boom"); err != nil {
 		t.Fatal(err)
@@ -281,7 +285,7 @@ func TestSessionHistoryMigrationAndClear(t *testing.T) {
 	}
 	defer s.Close()
 	old, err := s.GetSession("ses_old")
-	if err != nil || !old.ArchivedAt.IsZero() || old.OpenCodeSessionID != "ses_oc" {
+	if err != nil || !old.ArchivedAt.IsZero() || old.AgentSessionID != "ses_oc" {
 		t.Fatalf("migrated session = %+v %v", old, err)
 	}
 	history, err := s.ListSessionSummariesByDocument("/repo/doc.md")
@@ -292,7 +296,7 @@ func TestSessionHistoryMigrationAndClear(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fresh.ID == old.ID || fresh.OpenCodeSessionID != "" || !fresh.ArchivedAt.IsZero() {
+	if fresh.ID == old.ID || fresh.AgentSessionID != "" || !fresh.ArchivedAt.IsZero() {
 		t.Fatalf("fresh session = %+v", fresh)
 	}
 	oldArchived, _ := s.GetSession("ses_old")
@@ -331,7 +335,7 @@ func TestCommentDraftsPersistAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess, err := s.GetOrCreateSession("/repo/doc.md", "/repo")
+	sess, err := s.GetOrCreateSession("/repo/doc.md", "/repo", "opencode")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -113,8 +113,9 @@ func run() error {
 	dataDir := flag.String("data-dir", "", "application data directory (default platform data dir)")
 	repoRoot := flag.String("repo", "", "primary repository root (default: enclosing git root or the document's directory)")
 	flag.Var(&refs, "ref", "read-only reference repository as alias=path (repeatable)")
+	agentName := flag.String("agent", "opencode", "agent backend: opencode, pi, omp, or claude")
 	noBrowser := flag.Bool("no-browser", false, "do not open the browser automatically")
-	noAgent := flag.Bool("no-agent", false, "run without the OpenCode agent (reader and comments only)")
+	noAgent := flag.Bool("no-agent", false, "run without an agent backend")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "Usage: trees [flags] <document.md>\n\nFlags:\n")
 		flag.PrintDefaults()
@@ -123,6 +124,11 @@ func run() error {
 	if flag.NArg() != 1 {
 		flag.Usage()
 		return errors.New("exactly one Markdown document path is required")
+	}
+	switch *agentName {
+	case "opencode", "pi", "omp", "claude":
+	default:
+		return fmt.Errorf("invalid --agent %q: expected opencode, pi, omp, or claude", *agentName)
 	}
 	docPath := flag.Arg(0)
 	dir := *dataDir
@@ -138,11 +144,19 @@ func run() error {
 	hub := server.NewEventHub()
 	var backend session.AgentBackend
 	if !*noAgent {
-		backend = session.NewManagedBackend(st, "")
+		switch *agentName {
+		case "opencode":
+			backend = session.NewManagedBackend(st, "")
+		case "pi", "omp":
+			backend = session.NewPIBackend(st, *agentName, dir)
+		case "claude":
+			backend = session.NewClaudeBackend(st, dir)
+		}
 	}
 	mgr := session.NewManager(session.Options{
 		Store:   st,
 		Backend: backend,
+		Agent:   *agentName,
 		OnEvent: hub.Publish,
 	})
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

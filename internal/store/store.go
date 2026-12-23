@@ -33,13 +33,15 @@ var (
 
 // Session is one document review session.
 type Session struct {
-	ID                string    `json:"id"`
-	DocumentPath      string    `json:"documentPath"`
-	PrimaryRoot       string    `json:"primaryRoot"`
-	OpenCodeSessionID string    `json:"opencodeSessionId,omitempty"`
-	ArchivedAt        time.Time `json:"archivedAt,omitempty"`
-	CreatedAt         time.Time `json:"createdAt"`
-	UpdatedAt         time.Time `json:"updatedAt"`
+	ID                    string    `json:"id"`
+	DocumentPath          string    `json:"documentPath"`
+	PrimaryRoot           string    `json:"primaryRoot"`
+	Agent                 string    `json:"agent"`
+	AgentSessionID        string    `json:"agentSessionId,omitempty"`
+	AgentSessionCreatedAt time.Time `json:"agentSessionCreatedAt,omitempty"`
+	ArchivedAt            time.Time `json:"archivedAt,omitempty"`
+	CreatedAt             time.Time `json:"createdAt"`
+	UpdatedAt             time.Time `json:"updatedAt"`
 }
 
 // SessionSummary is a history-list entry for a document's session.
@@ -89,21 +91,22 @@ type Message struct {
 
 // QueueItem is one queued comment or follow-up.
 type QueueItem struct {
-	ID                string    `json:"id"`
-	SessionID         string    `json:"sessionId"`
-	ThreadID          string    `json:"threadId"`
-	Comment           string    `json:"comment"`
-	State             string    `json:"state"`
-	BaseRevisionID    string    `json:"baseRevisionId,omitempty"`
-	ResultRevisionID  string    `json:"resultRevisionId,omitempty"`
-	OpenCodeMessageID string    `json:"opencodeMessageId,omitempty"`
-	Error             string    `json:"error,omitempty"`
-	AttentionJSON     string    `json:"attentionJson,omitempty"`
-	HistoryIncluded   bool      `json:"historyIncluded,omitempty"`
-	CreatedAt         time.Time `json:"createdAt"`
-	UpdatedAt         time.Time `json:"updatedAt"`
-	StartedAt         time.Time `json:"startedAt,omitempty"`
-	CompletedAt       time.Time `json:"completedAt,omitempty"`
+	ID               string    `json:"id"`
+	SessionID        string    `json:"sessionId"`
+	ThreadID         string    `json:"threadId"`
+	Comment          string    `json:"comment"`
+	State            string    `json:"state"`
+	BaseRevisionID   string    `json:"baseRevisionId,omitempty"`
+	ResultRevisionID string    `json:"resultRevisionId,omitempty"`
+	AgentMessageID   string    `json:"agentMessageId,omitempty"`
+	AgentPrompt      string    `json:"agentPrompt,omitempty"`
+	Error            string    `json:"error,omitempty"`
+	AttentionJSON    string    `json:"attentionJson,omitempty"`
+	HistoryIncluded  bool      `json:"historyIncluded,omitempty"`
+	CreatedAt        time.Time `json:"createdAt"`
+	UpdatedAt        time.Time `json:"updatedAt"`
+	StartedAt        time.Time `json:"startedAt,omitempty"`
+	CompletedAt      time.Time `json:"completedAt,omitempty"`
 }
 
 // AgentSettings is the per-session explicit model/effort selection.
@@ -360,19 +363,22 @@ func (s *Store) SnapshotCount() (int, error) {
 
 // --- Sessions ---
 
-const sessionCols = `id, document_path, primary_root, opencode_session_id, archived_at, created_at, updated_at`
+const sessionCols = `id, document_path, primary_root, agent, agent_session_id, agent_session_created_at, archived_at, created_at, updated_at`
 
 // GetOrCreateSession returns the active session for documentPath or creates it.
-func (s *Store) GetOrCreateSession(documentPath, primaryRoot string) (*Session, error) {
+func (s *Store) GetOrCreateSession(documentPath, primaryRoot, agent string) (*Session, error) {
 	if existing, err := s.GetActiveSessionByDocument(documentPath); err == nil {
 		return existing, nil
 	} else if !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
+	if agent == "" {
+		agent = "opencode"
+	}
 	id := NewID("ses_")
 	now := nowMs()
-	_, err := s.db.Exec(`INSERT INTO sessions(id, document_path, primary_root, created_at, updated_at) VALUES(?,?,?,?,?)`,
-		id, documentPath, primaryRoot, now, now)
+	_, err := s.db.Exec(`INSERT INTO sessions(id, document_path, primary_root, agent, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
+		id, documentPath, primaryRoot, agent, now, now)
 	if err != nil {
 		// A concurrent insert may have won the unique active-session constraint.
 		if existing, err2 := s.GetActiveSessionByDocument(documentPath); err2 == nil {
@@ -385,13 +391,14 @@ func (s *Store) GetOrCreateSession(documentPath, primaryRoot string) (*Session, 
 
 func scanSession(sc interface{ Scan(...any) error }) (*Session, error) {
 	var x Session
-	var archived, created, updated int64
-	if err := sc.Scan(&x.ID, &x.DocumentPath, &x.PrimaryRoot, &x.OpenCodeSessionID, &archived, &created, &updated); err != nil {
+	var agentCreated, archived, created, updated int64
+	if err := sc.Scan(&x.ID, &x.DocumentPath, &x.PrimaryRoot, &x.Agent, &x.AgentSessionID, &agentCreated, &archived, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
+	x.AgentSessionCreatedAt = fromMs(agentCreated)
 	x.ArchivedAt = fromMs(archived)
 	x.CreatedAt = fromMs(created)
 	x.UpdatedAt = fromMs(updated)
@@ -489,8 +496,8 @@ func (s *Store) ArchiveAndCreateSession(oldSessionID string) (*Session, error) {
 		return nil, ErrInvalidState
 	}
 	newID := NewID("ses_")
-	if _, err := tx.Exec(`INSERT INTO sessions(id, document_path, primary_root, opencode_session_id, archived_at, created_at, updated_at) VALUES(?,?,?,'',0,?,?)`,
-		newID, old.DocumentPath, old.PrimaryRoot, now, now); err != nil {
+	if _, err := tx.Exec(`INSERT INTO sessions(id, document_path, primary_root, agent, agent_session_id, agent_session_created_at, archived_at, created_at, updated_at) VALUES(?,?,?,?,'',0,0,?,?)`,
+		newID, old.DocumentPath, old.PrimaryRoot, old.Agent, now, now); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`INSERT INTO repos(session_id, path, alias) SELECT ?, path, alias FROM repos WHERE session_id=?`, newID, oldSessionID); err != nil {
@@ -533,9 +540,12 @@ func (s *Store) ActivateSession(sessionID string) (*Session, error) {
 	return s.GetSession(sessionID)
 }
 
-// SetOpenCodeSessionID stores the OpenCode session id for a session.
-func (s *Store) SetOpenCodeSessionID(sessionID, ocID string) error {
-	res, err := s.db.Exec(`UPDATE sessions SET opencode_session_id=?, updated_at=? WHERE id=?`, ocID, nowMs(), sessionID)
+// SetAgentSessionID stores the agent conversation id for a session and
+// records when a new conversation started.
+func (s *Store) SetAgentSessionID(sessionID, agentSessionID string) error {
+	now := nowMs()
+	res, err := s.db.Exec(`UPDATE sessions SET agent_session_created_at=CASE WHEN agent_session_id != ? OR agent_session_created_at = 0 THEN ? ELSE agent_session_created_at END, agent_session_id=?, updated_at=? WHERE id=?`,
+		agentSessionID, now, agentSessionID, now, sessionID)
 	if err != nil {
 		return err
 	}
@@ -544,6 +554,29 @@ func (s *Store) SetOpenCodeSessionID(sessionID, ocID string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetSessionAgent switches a session to a different agent backend, clearing
+// its agent conversation id and model settings while keeping threads and
+// revisions.
+func (s *Store) SetSessionAgent(sessionID, agent string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := nowMs()
+	res, err := tx.Exec(`UPDATE sessions SET agent=?, agent_session_id='', agent_session_created_at=0, updated_at=? WHERE id=?`, agent, now, sessionID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(`DELETE FROM session_agent_settings WHERE session_id=?`, sessionID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetAgentSettings returns the explicit model/effort selection for a session.
@@ -816,7 +849,7 @@ func scanQueue(sc interface{ Scan(...any) error }) (*QueueItem, error) {
 	var q QueueItem
 	var created, updated, started, completed int64
 	var historyIncluded int
-	if err := sc.Scan(&q.ID, &q.SessionID, &q.ThreadID, &q.Comment, &q.State, &q.BaseRevisionID, &q.ResultRevisionID, &q.OpenCodeMessageID, &q.Error, &q.AttentionJSON, &created, &updated, &started, &completed, &historyIncluded); err != nil {
+	if err := sc.Scan(&q.ID, &q.SessionID, &q.ThreadID, &q.Comment, &q.State, &q.BaseRevisionID, &q.ResultRevisionID, &q.AgentMessageID, &q.AgentPrompt, &q.Error, &q.AttentionJSON, &created, &updated, &started, &completed, &historyIncluded); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -830,7 +863,7 @@ func scanQueue(sc interface{ Scan(...any) error }) (*QueueItem, error) {
 	return &q, nil
 }
 
-const queueCols = `id, session_id, thread_id, comment, state, base_revision_id, result_revision_id, opencode_message_id, error, attention_json, created_at, updated_at, started_at, completed_at, history_included`
+const queueCols = `id, session_id, thread_id, comment, state, base_revision_id, result_revision_id, agent_message_id, agent_prompt, error, attention_json, created_at, updated_at, started_at, completed_at, history_included`
 
 func getQueueQ(q queryer, id string) (*QueueItem, error) {
 	return scanQueue(q.QueryRow(`SELECT `+queueCols+` FROM queue_items WHERE id=?`, id))
@@ -838,6 +871,12 @@ func getQueueQ(q queryer, id string) (*QueueItem, error) {
 
 // GetQueueItem loads a queue item.
 func (s *Store) GetQueueItem(id string) (*QueueItem, error) { return getQueueQ(s.db, id) }
+
+// GetQueueItemByAgentMessageID loads the queue item for a session's agent
+// message id.
+func (s *Store) GetQueueItemByAgentMessageID(sessionID, agentMessageID string) (*QueueItem, error) {
+	return scanQueue(s.db.QueryRow(`SELECT `+queueCols+` FROM queue_items WHERE session_id=? AND agent_message_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1`, sessionID, agentMessageID))
+}
 
 // ListQueueItems lists queue items for a session in FIFO order.
 func (s *Store) ListQueueItems(sessionID string) ([]QueueItem, error) {
@@ -887,8 +926,8 @@ func (s *Store) CreateComment(sessionID, anchorJSON, comment, revisionID string)
 	}
 	itemID := NewID("qi_")
 	msgID := NewID("msg_")
-	stableID := StableOpenCodeMessageID(itemID)
-	if _, err := tx.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, opencode_message_id, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+	stableID := StableAgentMessageID(itemID)
+	if _, err := tx.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, agent_message_id, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
 		itemID, sessionID, threadID, comment, "queued", revisionID, stableID, now, now); err != nil {
 		return nil, nil, nil, err
 	}
@@ -937,8 +976,8 @@ func (s *Store) CreateChatMessage(sessionID, message, revisionID string) (*Threa
 	}
 	itemID := NewID("qi_")
 	msgID := NewID("msg_")
-	stableID := StableOpenCodeMessageID(itemID)
-	if _, err := tx.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, opencode_message_id, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+	stableID := StableAgentMessageID(itemID)
+	if _, err := tx.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, agent_message_id, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
 		itemID, sessionID, th.ID, message, "queued", revisionID, stableID, now, now); err != nil {
 		return nil, nil, nil, err
 	}
@@ -960,9 +999,9 @@ func (s *Store) CreateChatMessage(sessionID, message, revisionID string) (*Threa
 	return th, msg, item, nil
 }
 
-// StableOpenCodeMessageID derives the idempotent OpenCode message id from a
-// queue item id.
-func StableOpenCodeMessageID(queueItemID string) string {
+// StableAgentMessageID derives the idempotent agent message id from a queue
+// item id.
+func StableAgentMessageID(queueItemID string) string {
 	base := strings.TrimPrefix(queueItemID, "qi_")
 	base = strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'f') || (r >= '0' && r <= '9') {
@@ -1002,8 +1041,8 @@ func (s *Store) AddReply(threadID, comment, anchorJSON, revisionID string, updat
 	}
 	itemID := NewID("qi_")
 	msgID := NewID("msg_")
-	stableID := StableOpenCodeMessageID(itemID)
-	if _, err := tx.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, opencode_message_id, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+	stableID := StableAgentMessageID(itemID)
+	if _, err := tx.Exec(`INSERT INTO queue_items(id, session_id, thread_id, comment, state, base_revision_id, agent_message_id, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
 		itemID, th.SessionID, threadID, comment, "queued", revisionID, stableID, now, now); err != nil {
 		return nil, nil, err
 	}
@@ -1084,14 +1123,15 @@ func validState(st string) bool {
 }
 
 // StartQueueRun transitions to resolving then running, recording base revision
-// and stable OpenCode message id atomically.
-func (s *Store) StartQueueRun(itemID, baseRevisionID, ocMessageID string) (*QueueItem, error) {
-	return s.StartQueueRunWithHistory(itemID, baseRevisionID, ocMessageID, false)
+// and stable agent message id atomically.
+func (s *Store) StartQueueRun(itemID, baseRevisionID, agentMessageID string) (*QueueItem, error) {
+	return s.StartQueueRunWithHistory(itemID, baseRevisionID, agentMessageID, false, "")
 }
 
 // StartQueueRunWithHistory is StartQueueRun plus whether the prompt includes
-// restored thread history after a context compaction.
-func (s *Store) StartQueueRunWithHistory(itemID, baseRevisionID, ocMessageID string, historyIncluded bool) (*QueueItem, error) {
+// restored thread history after a context compaction, and the exact prompt
+// sent to the agent.
+func (s *Store) StartQueueRunWithHistory(itemID, baseRevisionID, agentMessageID string, historyIncluded bool, agentPrompt string) (*QueueItem, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -1116,8 +1156,8 @@ func (s *Store) StartQueueRunWithHistory(itemID, baseRevisionID, ocMessageID str
 			return nil, ErrInvalidState
 		}
 	}
-	res, err = tx.Exec(`UPDATE queue_items SET state='running', base_revision_id=?, opencode_message_id=?, history_included=?, error='', attention_json='', started_at=?, updated_at=? WHERE id=?`,
-		baseRevisionID, ocMessageID, history, now, now, itemID)
+	res, err = tx.Exec(`UPDATE queue_items SET state='running', base_revision_id=?, agent_message_id=?, agent_prompt=?, history_included=?, error='', attention_json='', started_at=?, updated_at=? WHERE id=?`,
+		baseRevisionID, agentMessageID, agentPrompt, history, now, now, itemID)
 	if err != nil {
 		return nil, mapQueueErr(err)
 	}
@@ -1166,7 +1206,7 @@ func (s *Store) SetQueueFailed(itemID, errMsg string) error {
 }
 
 // RetryQueueItem resets a parked/failed item to queued, preserving its stable
-// OpenCode message id so a resend is idempotent.
+// agent message id so a resend is idempotent.
 func (s *Store) RetryQueueItem(itemID string) error {
 	tx, err := s.db.Begin()
 	if err != nil {

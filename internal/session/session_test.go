@@ -139,7 +139,7 @@ func (e *testEnv) ocSessionID() string {
 	if s == nil {
 		return ""
 	}
-	return s.OpenCodeSessionID
+	return s.AgentSessionID
 }
 
 func TestQueueOrderFollowUpsOneSession(t *testing.T) {
@@ -181,7 +181,7 @@ func TestQueueOrderFollowUpsOneSession(t *testing.T) {
 		!strings.Contains(p1.Prompt, "Comment: Comment one") {
 		t.Errorf("prompt1 = %s", p1.Prompt)
 	}
-	env.fb.complete(ocID, item1.OpenCodeMessageID, "Answer one", nil)
+	env.fb.complete(ocID, item1.AgentMessageID, "Answer one", nil)
 	waitFor(t, 2*time.Second, "item1 done", func() bool { return env.queueState(item1.ID).State == "done" })
 	tv1 := env.thread(t, th1.ID)
 	if len(tv1.Messages) != 2 || tv1.Messages[1].Author != "agent" || tv1.Messages[1].Body != "Answer one" {
@@ -193,10 +193,10 @@ func TestQueueOrderFollowUpsOneSession(t *testing.T) {
 	if !strings.Contains(subs[1].Prompt, "Comment: Comment two") || subs[1].OCSessionID != ocID {
 		t.Errorf("prompt2 = %+v", subs[1])
 	}
-	env.fb.complete(ocID, item2.OpenCodeMessageID, "Answer two", nil)
+	env.fb.complete(ocID, item2.AgentMessageID, "Answer two", nil)
 	waitFor(t, 2*time.Second, "item2 done", func() bool { return env.queueState(item2.ID).State == "done" })
 	waitFor(t, 2*time.Second, "third submit", func() bool { return env.fb.submitCount() == 3 })
-	env.fb.complete(ocID, item3.OpenCodeMessageID, "Answer three", nil)
+	env.fb.complete(ocID, item3.AgentMessageID, "Answer three", nil)
 	waitFor(t, 2*time.Second, "item3 done", func() bool { return env.queueState(item3.ID).State == "done" })
 
 	// Follow-up in thread 1 continues the same OpenCode session.
@@ -225,7 +225,7 @@ func TestQueueOrderFollowUpsOneSession(t *testing.T) {
 }
 
 // helpers to get the stable OpenCode message id from a QueueItemView.
-// (Store.QueueItem.OpenCodeMessageID is embedded in QueueItemView.)
+// (Store.QueueItem.AgentMessageID is embedded in QueueItemView.)
 
 func TestStaleAnchorParksAndBlocksQueue(t *testing.T) {
 	content := "# Doc\n\nAlpha passage stays.\n\nBeta passage will be deleted.\n\nGamma passage replacement.\n"
@@ -600,7 +600,7 @@ func TestRestartReconciliation(t *testing.T) {
 			return it != nil && it.State == "failed"
 		})
 		failed, _ := env2.st.GetQueueItem(item)
-		if failed.Error == "" || failed.OpenCodeMessageID != sub.MessageID {
+		if failed.Error == "" || failed.AgentMessageID != sub.MessageID {
 			t.Errorf("failed item = %+v", failed)
 		}
 		if err := env2.mgr.RetryQueueItem(env2.ctx, item); err != nil {
@@ -737,7 +737,7 @@ func TestFailedItemRetry(t *testing.T) {
 	if env.fb.submitCount() != 0 {
 		t.Errorf("failed submit was recorded")
 	}
-	firstMsgID := env.queueState(item).OpenCodeMessageID
+	firstMsgID := env.queueState(item).AgentMessageID
 	if err := env.mgr.RetryQueueItem(env.ctx, item); err != nil {
 		t.Fatal(err)
 	}
@@ -1014,7 +1014,7 @@ func TestCompactSessionSerializesWithWorker(t *testing.T) {
 	close(gate)
 	waitFor(t, 2*time.Second, "busy submit", func() bool { return env.fb.submitCount() == 3 })
 	items, _ := env.st.ListUnfinishedQueueItems(env.sess.ID)
-	env.fb.complete(ocID, items[0].OpenCodeMessageID, "Busy answer", nil)
+	env.fb.complete(ocID, items[0].AgentMessageID, "Busy answer", nil)
 	waitFor(t, 2*time.Second, "third done", func() bool {
 		it, _ := env.st.GetQueueItem(items[0].ID)
 		return it != nil && it.State == "done"
@@ -1187,11 +1187,11 @@ func TestClearAndActivateSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fresh.ID == oldID || fresh.OpenCodeSessionID != "" || !fresh.ArchivedAt.IsZero() {
+	if fresh.ID == oldID || fresh.AgentSessionID != "" || !fresh.ArchivedAt.IsZero() {
 		t.Fatalf("fresh session = %+v", fresh)
 	}
 	oldRec, _ := env.st.GetSession(oldID)
-	if oldRec.ArchivedAt.IsZero() || oldRec.OpenCodeSessionID != ocID {
+	if oldRec.ArchivedAt.IsZero() || oldRec.AgentSessionID != ocID {
 		t.Fatalf("old session after clear = %+v", oldRec)
 	}
 	if repos, _ := env.st.ListRepos(fresh.ID); len(repos) != 1 || repos[0].Alias != "ref" {

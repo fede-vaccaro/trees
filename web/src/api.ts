@@ -4,7 +4,9 @@ export interface Session {
   id: string;
   documentPath: string;
   primaryRoot: string;
-  opencodeSessionId?: string;
+  agent?: string;
+  agentSessionId?: string;
+  agentSessionCreatedAt?: string;
   archivedAt?: string;
   createdAt: string;
   updatedAt: string;
@@ -78,7 +80,7 @@ export interface QueueItem {
   state: "queued" | "resolving" | "running" | "done" | "needs_attention" | "failed";
   baseRevisionId?: string;
   resultRevisionId?: string;
-  opencodeMessageId?: string;
+  agentMessageId?: string;
   error?: string;
   attention?: Attention;
   createdAt: string;

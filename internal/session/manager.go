@@ -40,6 +40,7 @@ type Notice struct {
 type Options struct {
 	Store           *store.Store
 	Backend         AgentBackend
+	Agent           string        // opencode | pi | omp | claude (default opencode)
 	PollInterval    time.Duration // file watcher interval (default 400ms)
 	RunPollInterval time.Duration // run status polling interval (default 250ms)
 	OnEvent         func(Notice)
@@ -115,6 +116,7 @@ type RevisionDetail struct {
 type Manager struct {
 	store   *store.Store
 	backend AgentBackend
+	agent   string
 	poll    time.Duration
 	runPoll time.Duration
 
@@ -137,10 +139,14 @@ func NewManager(opts Options) *Manager {
 	if runPoll <= 0 {
 		runPoll = 250 * time.Millisecond
 	}
+	if opts.Agent == "" {
+		opts.Agent = "opencode"
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
 		store:    opts.Store,
 		backend:  opts.Backend,
+		agent:    opts.Agent,
 		poll:     poll,
 		runPoll:  runPoll,
 		sessions: map[string]*runtimeSession{},
@@ -399,9 +405,18 @@ func (m *Manager) OpenSession(ctx context.Context, documentPath, primaryRoot str
 			return nil, err
 		}
 	}
-	sess, err := m.store.GetOrCreateSession(docPath, root)
+	sess, err := m.store.GetOrCreateSession(docPath, root, m.agent)
 	if err != nil {
 		return nil, err
+	}
+	if sess.Agent != m.agent {
+		if err := m.store.SetSessionAgent(sess.ID, m.agent); err != nil {
+			return nil, err
+		}
+		m.stopBackendServer(sess.ID)
+		if sess, err = m.store.GetSession(sess.ID); err != nil {
+			return nil, err
+		}
 	}
 	if sess.PrimaryRoot != root {
 		if err := m.store.UpdateSessionPrimaryRoot(sess.ID, root); err != nil {
@@ -542,6 +557,17 @@ func (m *Manager) ActivateSession(ctx context.Context, sessionID string) (*store
 }
 
 func (m *Manager) resumeActiveSession(sess *store.Session) (*store.Session, error) {
+	if sess.Agent != m.agent {
+		if err := m.store.SetSessionAgent(sess.ID, m.agent); err != nil {
+			return nil, err
+		}
+		m.stopBackendServer(sess.ID)
+		fresh, err := m.store.GetSession(sess.ID)
+		if err != nil {
+			return nil, err
+		}
+		sess = fresh
+	}
 	rs, err := m.ensureRuntime(sess.ID)
 	if err != nil {
 		return nil, err
@@ -1375,14 +1401,14 @@ func (m *Manager) RespondPermission(ctx context.Context, itemID string, allow bo
 	if err := m.requireActiveSession(item.SessionID); err != nil {
 		return err
 	}
-	if sess.OpenCodeSessionID == "" {
-		return errors.New("session has no OpenCode session")
+	if sess.AgentSessionID == "" {
+		return errors.New("session has no agent session")
 	}
 	if m.backend == nil {
 		return errors.New("no agent backend")
 	}
 	for _, p := range att.Permissions {
-		if err := m.backend.ReplyPermission(ctx, item.SessionID, sess.OpenCodeSessionID, p.ID, allow); err != nil {
+		if err := m.backend.ReplyPermission(ctx, item.SessionID, sess.AgentSessionID, p.ID, allow); err != nil {
 			return err
 		}
 	}

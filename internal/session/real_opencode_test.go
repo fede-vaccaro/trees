@@ -128,7 +128,7 @@ func TestRealOpenCodeSpike(t *testing.T) {
 		t.Fatalf("first answer messages = %+v", tv.Messages)
 	}
 	sessRec, _ := st.GetSession(sess.ID)
-	ocID := sessRec.OpenCodeSessionID
+	ocID := sessRec.AgentSessionID
 	if ocID == "" {
 		t.Fatal("no OpenCode session id stored")
 	}
@@ -170,8 +170,8 @@ func TestRealOpenCodeSpike(t *testing.T) {
 	if err != nil || len(chatView.Messages) != 2 || !strings.Contains(chatView.Messages[1].Body, "Fake answer") {
 		t.Fatalf("chat messages = %+v (%v)", chatView, err)
 	}
-	if sessRecChat, _ := st.GetSession(sess.ID); sessRecChat.OpenCodeSessionID != ocID {
-		t.Errorf("chat changed OpenCode session id: %q -> %q", ocID, sessRecChat.OpenCodeSessionID)
+	if sessRecChat, _ := st.GetSession(sess.ID); sessRecChat.AgentSessionID != ocID {
+		t.Errorf("chat changed OpenCode session id: %q -> %q", ocID, sessRecChat.AgentSessionID)
 	}
 
 	// 3. An agent edit is applied, revisioned and re-anchored.
@@ -259,8 +259,8 @@ func TestRealOpenCodeSpike(t *testing.T) {
 		t.Fatalf("resume state=%s err=%s", got, envItemError(st, resumeItem))
 	}
 	sessRec2, _ := st.GetSession(sess.ID)
-	if sessRec2.OpenCodeSessionID != ocID {
-		t.Errorf("OpenCode session id changed after resume: %q -> %q", ocID, sessRec2.OpenCodeSessionID)
+	if sessRec2.AgentSessionID != ocID {
+		t.Errorf("OpenCode session id changed after resume: %q -> %q", ocID, sessRec2.AgentSessionID)
 	}
 	if !fake.sawHistory("After resume") {
 		t.Errorf("resumed session lost conversation history")

@@ -117,7 +117,7 @@ func (rs *runtimeSession) processItem(ctx context.Context, item *store.QueueItem
 
 func (rs *runtimeSession) ensureSession(ctx context.Context, sess *store.Session) (string, error) {
 	title := filepath.Base(sess.DocumentPath)
-	ocID, err := rs.mgr.backend.EnsureSession(ctx, sess.ID, sess.OpenCodeSessionID, title)
+	ocID, err := rs.mgr.backend.EnsureSession(ctx, sess.ID, sess.AgentSessionID, title)
 	if err != nil {
 		return "", err
 	}
@@ -164,9 +164,9 @@ func (rs *runtimeSession) processQueued(ctx context.Context, item *store.QueueIt
 		rs.markFailed(ctx, item, err.Error())
 		return outcomeContinue
 	}
-	if ocID != "" && sess.OpenCodeSessionID != ocID {
-		_ = rs.mgr.store.SetOpenCodeSessionID(sess.ID, ocID)
-		sess.OpenCodeSessionID = ocID
+	if ocID != "" && sess.AgentSessionID != ocID {
+		_ = rs.mgr.store.SetAgentSessionID(sess.ID, ocID)
+		sess.AgentSessionID = ocID
 	}
 
 	rs.opMu.Lock()
@@ -227,11 +227,11 @@ func (rs *runtimeSession) processQueued(ctx context.Context, item *store.QueueIt
 	} else {
 		prompt = BuildPromptWithHistory(sess.DocumentPath, resolved, item.Comment, history)
 	}
-	msgID := item.OpenCodeMessageID
+	msgID := item.AgentMessageID
 	if msgID == "" {
-		msgID = store.StableOpenCodeMessageID(item.ID)
+		msgID = store.StableAgentMessageID(item.ID)
 	}
-	runItem, err := rs.mgr.store.StartQueueRunWithHistory(item.ID, baseRev.ID, msgID, includeHistory)
+	runItem, err := rs.mgr.store.StartQueueRunWithHistory(item.ID, baseRev.ID, msgID, includeHistory, prompt)
 	if err != nil {
 		rs.opMu.Unlock()
 		if errors.Is(err, store.ErrActiveItem) {
@@ -270,9 +270,9 @@ func (rs *runtimeSession) processRunning(ctx context.Context, item *store.QueueI
 		rs.markFailed(ctx, item, err.Error())
 		return outcomeContinue
 	}
-	if ocID != "" && sess.OpenCodeSessionID != ocID {
-		_ = rs.mgr.store.SetOpenCodeSessionID(sess.ID, ocID)
-		sess.OpenCodeSessionID = ocID
+	if ocID != "" && sess.AgentSessionID != ocID {
+		_ = rs.mgr.store.SetAgentSessionID(sess.ID, ocID)
+		sess.AgentSessionID = ocID
 	}
 	baseRev, baseContent, err := rs.baseForItem(item)
 	if err != nil {
@@ -294,7 +294,7 @@ func (rs *runtimeSession) processRunning(ctx context.Context, item *store.QueueI
 	if len(perms) > 0 {
 		return rs.parkPermission(ctx, item, perms)
 	}
-	st, err := rs.mgr.backend.Status(ctx, rs.sessionID, ocID, item.OpenCodeMessageID)
+	st, err := rs.mgr.backend.Status(ctx, rs.sessionID, ocID, item.AgentMessageID)
 	if err != nil {
 		if ctx.Err() != nil {
 			return outcomeShutdown
@@ -304,7 +304,7 @@ func (rs *runtimeSession) processRunning(ctx context.Context, item *store.QueueI
 	}
 	switch st.State {
 	case RunMissing:
-		rs.markFailed(ctx, item, "OpenCode server no longer has the queued prompt")
+		rs.markFailed(ctx, item, "the agent session no longer has the queued prompt")
 		return outcomeContinue
 	case RunCompleted:
 		if err := rs.finishRun(ctx, item, sess, baseRev, baseContent, st.FinalText); err != nil {
@@ -366,7 +366,7 @@ func (rs *runtimeSession) followRun(ctx context.Context, item *store.QueueItem, 
 		if len(perms) > 0 {
 			return rs.parkPermission(ctx, item, perms), true
 		}
-		st, err := rs.mgr.backend.Status(ctx, rs.sessionID, ocID, item.OpenCodeMessageID)
+		st, err := rs.mgr.backend.Status(ctx, rs.sessionID, ocID, item.AgentMessageID)
 		if err != nil {
 			if ctx.Err() != nil {
 				return outcomeShutdown, true
@@ -378,7 +378,7 @@ func (rs *runtimeSession) followRun(ctx context.Context, item *store.QueueItem, 
 		case RunRunning:
 			return outcomeContinue, false
 		case RunMissing:
-			rs.markFailed(ctx, item, "OpenCode server no longer has the queued prompt")
+			rs.markFailed(ctx, item, "the agent session no longer has the queued prompt")
 			return outcomeContinue, true
 		case RunFailed, RunInterrupted:
 			msg := st.Error

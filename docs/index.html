@@ -124,8 +124,9 @@ $ ./trees PLAN.md</code></pre>
 
         <ul class="hero-meta" aria-label="Highlights">
           <li>Select &amp; comment</li>
-          <li>Threads with answers</li>
+          <li>Chat &amp; threads</li>
           <li>Reviewable edits</li>
+          <li>OpenCode, pi, omp, claude</li>
           <li>Private &amp; local</li>
         </ul>
       </div>
@@ -249,10 +250,34 @@ $ ./trees PLAN.md</code></pre>
 
           <article class="feature reveal">
             <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5h16v10H9.5L4 19V5.5Z"/><path d="M8 9h8M8 12h8M8 15h5"/></svg>
+            </div>
+            <h3>Chat in the same room</h3>
+            <p>Ask the document's agent anything in the Chat tab. Your messages, comment threads, and agent edits share one timeline and the same conversation, so context never gets split across tools.</p>
+          </article>
+
+          <article class="feature reveal">
+            <div class="feature-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 1 0 2.35-5.65"/><path d="M4 4v4h4"/><path d="M12 8v4l3 2"/></svg>
             </div>
             <h3>Follow-ups that remember</h3>
             <p>Keep the conversation going naturally. Follow-ups share the document's conversation, so you can say “make that shorter” or “try another angle” without repeating the context.</p>
+          </article>
+
+          <article class="feature reveal">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h11l3 3v13H5V4Z"/><path d="M8 11h8M8 15h5"/></svg>
+            </div>
+            <h3>Drafts that survive</h3>
+            <p>Start a comment when something catches your eye and finish it later. Comment drafts are saved as you type and survive reloads, closing the tab, and reopening the document.</p>
+          </article>
+
+          <article class="feature reveal">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h16M4 17h10"/><rect x="16" y="14" width="4" height="6" rx="1"/></svg>
+            </div>
+            <h3>Past sessions, kept</h3>
+            <p>Clear a review to start fresh with clean agent context and the current session moves to Past sessions. Switch back anytime to pick up the old conversation, threads, and revisions.</p>
           </article>
 
           <article class="feature reveal">
@@ -289,6 +314,7 @@ $ ./trees PLAN.md</code></pre>
               <li>See how full the context is at a glance, with a clear meter and used / maximum counts.</li>
               <li>Compact long sessions on demand. A running comment finishes first, and new comments simply wait their turn.</li>
               <li>Reply in an older thread after compacting and the agent gets that thread's full prior conversation automatically, so you don't need to repeat yourself.</li>
+              <li><span>Run with OpenCode, pi, omp, or claude via <code>--agent</code>. Switching backends keeps your threads and revisions, and gives the new agent the conversation history.</span></li>
             </ul>
           </div>
           <figure class="panel-shot">
@@ -309,7 +335,7 @@ $ ./trees PLAN.md</code></pre>
           <h2>Open a document in a minute.</h2>
           <p class="section-lede">
             Clone the repo, build the binary and point it at a Markdown file. All you need is Go 1.26+
-            and OpenCode for agent replies.
+            and one of OpenCode, pi, omp, or claude for agent replies.
           </p>
         </header>
 
@@ -349,7 +375,7 @@ go build -o trees ./cmd/trees</code></pre>
               </div>
               <pre><code>./trees path/to/document.md</code></pre>
             </div>
-            <p class="quick-note">The review opens in your browser at a local address. Add <code>--no-browser</code> to skip launching it automatically.</p>
+            <p class="quick-note">The review opens in your browser at a local address. Add <code>--no-browser</code> to skip launching it automatically, or <code>--agent pi</code> to pick OpenCode, pi, omp, or claude.</p>
           </article>
         </div>
 
@@ -414,7 +440,7 @@ go build -o trees ./cmd/trees</code></pre>
       </nav>
     </div>
     <div class="container footer-bottom">
-      <span>Built with Go, TypeScript and OpenCode.</span>
+      <span>Built with Go and TypeScript. Works with OpenCode, pi, omp and claude.</span>
       <span>Review data stays on your machine; nothing is written to your repo.</span>
     </div>
   </footer>

@@ -1,8 +1,9 @@
 # trees
 
 A local Markdown review application: render a Markdown document, select text,
-leave comments, and have an OpenCode-backed agent answer in threads and edit
-the document when asked. The first version follows `PLAN.md`.
+leave comments, and have an agent answer in threads and edit the document
+when asked. Choose between OpenCode, pi, omp, or claude. The first version
+follows `PLAN.md`.
 
 ## Build
 
@@ -28,8 +29,10 @@ Flags:
 - `--repo <dir>`: primary repository root (defaults to the enclosing git root
   or the document's directory). The document must live under this root.
 - `--ref alias=path`: read-only reference repository, repeatable.
+- `--agent <name>`: agent backend: `opencode` (default), `pi`, `omp`, or
+  `claude`.
 - `--no-browser`: do not open the browser automatically.
-- `--no-agent`: run the reader/comments/revisions without starting OpenCode.
+- `--no-agent`: run the reader/comments/revisions without starting an agent.
 
 The server binds to a random loopback port, sets a per-launch same-site token
 cookie, and prints the URL. State lives in SQLite plus content-addressed
@@ -40,9 +43,9 @@ repository.
 
 - Select rendered text (paragraphs, headings, list items, blockquotes, table
   cells, code blocks) and click **Comment**. Comments are queued FIFO per
-  document and share one OpenCode session.
+  document and share one agent session.
 - The serial worker snapshots the document, re-resolves the thread's anchor,
-  sends a prompt with a stable idempotent OpenCode message id, follows the
+  sends a prompt with a stable idempotent agent message id, follows the
   event stream (confirmed from stored messages), records the reply, and records
   a new revision plus diff if the document changed.
 - Threads show queued/working/needs-attention/failed states. A stale anchor or a
@@ -56,11 +59,14 @@ repository.
   from the active model context, the next reply in that thread automatically
   re-sends the thread's full prior conversation; subsequent replies rely on
   that restored prompt until another compaction.
+- Switching `--agent` on an existing review resets the agent session and model
+  settings while keeping threads, messages, and revisions. The new agent's
+  first reply in each thread receives the stored conversation history.
 
 ## Tests
 
 ```sh
-go test ./...                 # unit, fake OpenCode backend, agent API/UI tests
+go test ./...                 # unit, fake backend, agent API/UI tests
 go test -race ./...
 ```
 
@@ -76,6 +82,18 @@ It verifies session resume, the config overlay (references, read-only sandbox,
 single-document edit permission, denied out-of-scope reads), agent edits,
 follow-ups sharing history, and restarting the managed server while idle.
 
+The opt-in real pi/omp/claude tests use an isolated `HOME` and a fake local
+model server:
+
+```sh
+TREES_PI_SPIKE=1 TREES_OMP_SPIKE=1 TREES_CLAUDE_SPIKE=1 \
+  go test ./internal/session -run TestRealAgentCLIs -v
+```
+
+Each verifies replies, shared history, document edits and revisions, reference
+repository reads, out-of-scope read denial with no parked permission, and
+session resume after a restart.
+
 ## Layout
 
 ```text
@@ -84,6 +102,9 @@ internal/doc/        Markdown rendering, source map, sanitisation, assets
 internal/anchor/     anchors, diff hunks, exact/fuzzy re-resolution
 internal/session/    review sessions, queue worker, prompt, revisions
 internal/opencode/   managed OpenCode server, HTTP adapter, events
+internal/agentproc/  shared JSONL agent subprocess plumbing
+internal/piagent/    pi and omp JSONL RPC protocol and process adapter
+internal/claudeagent/ claude stream-json protocol and process adapter
 internal/store/      SQLite migrations, queries, snapshot blobs
 internal/server/     local HTTP API, SSE, auth, embedded UI
 web/                 TypeScript UI, styles, embedded dist/

@@ -113,7 +113,7 @@ func run() error {
 	dataDir := flag.String("data-dir", "", "application data directory (default platform data dir)")
 	repoRoot := flag.String("repo", "", "primary repository root (default: enclosing git root or the document's directory)")
 	flag.Var(&refs, "ref", "read-only reference repository as alias=path (repeatable)")
-	agentName := flag.String("agent", "opencode", "agent backend: opencode, pi, omp, or claude")
+	agentName := flag.String("agent", "opencode", "agent backend: opencode, pi, omp, claude, or codex")
 	noBrowser := flag.Bool("no-browser", false, "do not open the browser automatically")
 	noAgent := flag.Bool("no-agent", false, "run without an agent backend")
 	flag.Usage = func() {
@@ -126,9 +126,11 @@ func run() error {
 		return errors.New("exactly one Markdown document path is required")
 	}
 	switch *agentName {
-	case "opencode", "pi", "omp", "claude":
+	case "codex-cli":
+		*agentName = "codex"
+	case "opencode", "pi", "omp", "claude", "codex":
 	default:
-		return fmt.Errorf("invalid --agent %q: expected opencode, pi, omp, or claude", *agentName)
+		return fmt.Errorf("invalid --agent %q: expected opencode, pi, omp, claude, or codex", *agentName)
 	}
 	docPath := flag.Arg(0)
 	dir := *dataDir
@@ -149,6 +151,8 @@ func run() error {
 			backend = session.NewManagedBackend(st, "")
 		case "pi", "omp":
 			backend = session.NewPIBackend(st, *agentName, dir)
+		case "codex":
+			backend = session.NewCodexBackend(st, dir)
 		case "claude":
 			backend = session.NewClaudeBackend(st, dir)
 		}

@@ -276,8 +276,8 @@ func (rs *runtimeSession) monitorCompaction(ctx context.Context, ocID string, ba
 		case <-ctx.Done():
 			rs.clearCompacting("")
 			return
-		case <-rs.compactSignal:
-			rs.clearCompacting("")
+		case msg := <-rs.compactSignal:
+			rs.clearCompacting(msg)
 			return
 		case <-deadline.C:
 			rs.clearCompacting("Compaction timed out")
@@ -317,7 +317,7 @@ func (rs *runtimeSession) eventLoop(ctx context.Context) {
 			}
 			if isCompactionEnd(ev.Type) && rs.isCompacting() {
 				select {
-				case rs.compactSignal <- struct{}{}:
+				case rs.compactSignal <- ev.Error:
 				default:
 				}
 			}

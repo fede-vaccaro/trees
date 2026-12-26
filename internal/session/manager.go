@@ -40,7 +40,7 @@ type Notice struct {
 type Options struct {
 	Store           *store.Store
 	Backend         AgentBackend
-	Agent           string        // opencode | pi | omp | claude (default opencode)
+	Agent           string        // opencode | pi | omp | claude | codex (default opencode)
 	PollInterval    time.Duration // file watcher interval (default 400ms)
 	RunPollInterval time.Duration // run status polling interval (default 250ms)
 	OnEvent         func(Notice)
@@ -197,7 +197,7 @@ type runtimeSession struct {
 
 	compactMu     sync.Mutex
 	compacting    bool
-	compactSignal chan struct{}
+	compactSignal chan string
 	compactErr    string
 
 	docMu    sync.Mutex
@@ -218,7 +218,7 @@ func (m *Manager) ensureRuntime(sessionID string) (*runtimeSession, error) {
 		ctx:           ctx,
 		cancel:        cancel,
 		wake:          make(chan struct{}, 1),
-		compactSignal: make(chan struct{}, 1),
+		compactSignal: make(chan string, 1),
 		docCache:      map[string]*doc.Result{},
 	}
 	m.sessions[sessionID] = rs

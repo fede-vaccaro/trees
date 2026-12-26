@@ -126,7 +126,7 @@ $ ./trees PLAN.md</code></pre>
           <li>Select &amp; comment</li>
           <li>Chat &amp; threads</li>
           <li>Reviewable edits</li>
-          <li>OpenCode, pi, omp, claude</li>
+          <li>OpenCode, pi, omp, claude, Codex CLI</li>
           <li>Private &amp; local</li>
         </ul>
       </div>
@@ -314,7 +314,7 @@ $ ./trees PLAN.md</code></pre>
               <li>See how full the context is at a glance, with a clear meter and used / maximum counts.</li>
               <li>Compact long sessions on demand. A running comment finishes first, and new comments simply wait their turn.</li>
               <li>Reply in an older thread after compacting and the agent gets that thread's full prior conversation automatically, so you don't need to repeat yourself.</li>
-              <li><span>Run with OpenCode, pi, omp, or claude via <code>--agent</code>. Switching backends keeps your threads and revisions, and gives the new agent the conversation history.</span></li>
+              <li><span>Run with OpenCode, pi, omp, claude, or Codex CLI via <code>--agent</code>. Switching backends keeps your threads and revisions, and gives the new agent the conversation history.</span></li>
             </ul>
           </div>
           <figure class="panel-shot">
@@ -335,7 +335,7 @@ $ ./trees PLAN.md</code></pre>
           <h2>Open a document in a minute.</h2>
           <p class="section-lede">
             Clone the repo, build the binary and point it at a Markdown file. All you need is Go 1.26+
-            and one of OpenCode, pi, omp, or claude for agent replies.
+            and one of OpenCode, pi, omp, claude, or Codex CLI for agent replies.
           </p>
         </header>
 
@@ -375,7 +375,7 @@ go build -o trees ./cmd/trees</code></pre>
               </div>
               <pre><code>./trees path/to/document.md</code></pre>
             </div>
-            <p class="quick-note">The review opens in your browser at a local address. Add <code>--no-browser</code> to skip launching it automatically, or <code>--agent pi</code> to pick OpenCode, pi, omp, or claude.</p>
+            <p class="quick-note">The review opens in your browser at a local address. Add <code>--no-browser</code> to skip launching it automatically, or <code>--agent codex</code> to use Codex CLI.</p>
           </article>
         </div>
 
@@ -440,7 +440,7 @@ go build -o trees ./cmd/trees</code></pre>
       </nav>
     </div>
     <div class="container footer-bottom">
-      <span>Built with Go and TypeScript. Works with OpenCode, pi, omp and claude.</span>
+      <span>Built with Go and TypeScript. Works with OpenCode, pi, omp, claude and Codex CLI.</span>
       <span>Review data stays on your machine; nothing is written to your repo.</span>
     </div>
   </footer>

@@ -1379,3 +1379,29 @@ func (s *Store) RecordRevisionWithID(revID, sessionID, parentID, contentHash, so
 	}
 	return s.GetRevision(id)
 }
+
+// AgentExchange is a completed prompt and reply from a review's current agent.
+type AgentExchange struct{ MessageID, Prompt, Reply string }
+
+// RecentAgentExchanges returns recent exchanges newest first, across comments
+// and chat. Exclude earlier backends when rebuilding an ephemeral conversation.
+func (s *Store) RecentAgentExchanges(sessionID string, limit int) ([]AgentExchange, error) {
+	rows, err := s.db.Query(`SELECT q.agent_message_id, q.agent_prompt, m.body
+ FROM queue_items q JOIN sessions s ON s.id=q.session_id
+ JOIN messages m ON m.queue_item_id=q.id AND m.author='agent'
+ WHERE q.session_id=? AND q.state='done' AND q.completed_at>=s.agent_session_created_at
+ ORDER BY q.completed_at DESC, q.rowid DESC LIMIT ?`, sessionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []AgentExchange
+	for rows.Next() {
+		var e AgentExchange
+		if err := rows.Scan(&e.MessageID, &e.Prompt, &e.Reply); err != nil {
+			return nil, err
+		}
+		result = append(result, e)
+	}
+	return result, rows.Err()
+}

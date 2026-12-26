@@ -1,5 +1,5 @@
 // Package agentproc provides the shared JSONL subprocess plumbing for
-// stdio agent backends (pi, omp, claude).
+// stdio agent backends (pi, omp, claude, codex).
 package agentproc
 
 import (
@@ -152,7 +152,10 @@ func (p *Process) handleLine(line []byte) {
 		}
 	}
 	var head struct {
-		Type      string          `json:"type"`
+		Type      string `json:"type"`
+		Method    string
+		Result    json.RawMessage
+		Error     json.RawMessage
 		ID        json.RawMessage `json:"id"`
 		RequestID string          `json:"request_id"`
 		Command   string          `json:"command"`
@@ -177,6 +180,11 @@ func (p *Process) handleLine(line []byte) {
 		}
 	}
 	isResp := head.Type == "response" || head.Type == "control_response" || strings.HasSuffix(head.Type, "_response")
+	// Codex app-server uses JSON-RPC envelopes. Server requests also carry
+	// ids, but only replies have a result or error and no method.
+	if head.Type == "" && head.Method == "" && id != "" && (head.Result != nil || head.Error != nil) {
+		isResp = true
+	}
 	if isResp {
 		var ch chan json.RawMessage
 		p.pendingMu.Lock()

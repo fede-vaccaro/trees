@@ -45,6 +45,7 @@ type PermissionRequest struct {
 type Event struct {
 	Type      string
 	SessionID string
+	Error     string
 }
 
 // ModelOption is one selectable agent model and its reasoning-effort variants.

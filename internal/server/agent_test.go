@@ -300,9 +300,11 @@ func TestAgentAPI(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("create comment status=%d body=%s", resp.StatusCode, body)
 	}
-	waitForTest(t, 2*time.Second, "busy queue item", func() bool {
+	// Wait for the worker to finish starting the run before the cleanup
+	// below marks it failed. Otherwise StartQueueRun can undo the cleanup.
+	waitForTest(t, 2*time.Second, "running queue item", func() bool {
 		items, _ := tc.store.ListUnfinishedQueueItems(tc.sessionID)
-		return len(items) > 0
+		return len(items) == 1 && items[0].State == "running"
 	})
 	resp, _ = tc.do("POST", "/api/sessions/"+tc.sessionID+"/agent/compact", map[string]any{}, true)
 	if resp.StatusCode != http.StatusConflict {

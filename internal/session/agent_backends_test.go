@@ -56,6 +56,8 @@ func setupCLITestEnv(t *testing.T, flavor string) *cliTestEnv {
 		t.Setenv("TREES_PI_BIN", wrapper)
 	case "omp":
 		t.Setenv("TREES_OMP_BIN", wrapper)
+	case "codex":
+		t.Setenv("TREES_CODEX_BIN", wrapper)
 	case "claude":
 		t.Setenv("TREES_CLAUDE_BIN", wrapper)
 	}
@@ -69,6 +71,8 @@ func setupCLITestEnv(t *testing.T, flavor string) *cliTestEnv {
 	case "pi", "omp":
 		env.pi = NewPIBackend(st, flavor, dataDir)
 		env.backend = env.pi
+	case "codex":
+		env.backend = NewCodexBackend(st, dataDir)
 	case "claude":
 		env.claude = NewClaudeBackend(st, dataDir)
 		env.backend = env.claude

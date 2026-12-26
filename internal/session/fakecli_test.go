@@ -135,6 +135,10 @@ func runFakeCLI(flavor string) {
 		if err := json.Unmarshal([]byte(line), &frame); err != nil {
 			continue
 		}
+		if flavor == "codex" {
+			f.handleCodex(frame)
+			continue
+		}
 		if !f.handleFrame(frame) {
 			return
 		}

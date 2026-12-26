@@ -18,9 +18,8 @@ import (
 	"trees/internal/store"
 )
 
-// realAgentLLM is a fake model server that speaks both the OpenAI chat
-// completions SSE protocol (pi, omp) and the Anthropic messages SSE protocol
-// (claude). It drives read/edit tool calls from markers in the prompt.
+// realAgentLLM serves Chat Completions (pi, omp), Responses (Codex), and
+// Anthropic Messages (claude). Prompt markers drive read/edit tool calls.
 type realAgentLLM struct {
 	*httptest.Server
 	docPath string
@@ -108,6 +107,10 @@ func flattenContent(v any) string {
 func (f *realAgentLLM) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	raw := string(body)
+	if strings.HasSuffix(r.URL.Path, "/responses") {
+		f.handleResponses(w, raw)
+		return
+	}
 	if strings.HasSuffix(r.URL.Path, "/messages") {
 		f.handleAnthropic(w, raw)
 		return
@@ -424,6 +427,7 @@ func TestRealAgentCLIs(t *testing.T) {
 	}{
 		{"pi", "TREES_PI_SPIKE", []string{"pi"}},
 		{"omp", "TREES_OMP_SPIKE", []string{"omp"}},
+		{"codex", "TREES_CODEX_SPIKE", []string{"codex"}},
 		{"claude", "TREES_CLAUDE_SPIKE", []string{"claude"}},
 	}
 	for _, fl := range flavors {
@@ -491,6 +495,19 @@ func runRealAgentCLI(t *testing.T, flavor string) {
 		b, _ := json.Marshal(models)
 		os.WriteFile(filepath.Join(agentDir, "models.json"), b, 0o644)
 		os.WriteFile(filepath.Join(agentDir, "config.yml"), []byte("modelRoles:\n  default: fake/fake-model\n"), 0o644)
+	case "codex":
+		t.Setenv("CODEX_HOME", home)
+		t.Setenv("TREES_CODEX_BIN", "codex")
+		cfg := fmt.Sprintf(`model_provider = "fake"
+model = "gpt-5.4"
+[model_providers.fake]
+name = "Local"
+base_url = "%s/v1"
+wire_api = "responses"
+`, fake.URL)
+		if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
+			t.Fatal(err)
+		}
 	case "claude":
 		cfgDir := filepath.Join(home, ".claude")
 		os.MkdirAll(cfgDir, 0o755)
@@ -511,6 +528,8 @@ func runRealAgentCLI(t *testing.T, flavor string) {
 	switch flavor {
 	case "pi", "omp":
 		backend = NewPIBackend(st, flavor, dataDir)
+	case "codex":
+		backend = NewCodexBackend(st, dataDir)
 	case "claude":
 		backend = NewClaudeBackend(st, dataDir)
 	}
@@ -666,4 +685,74 @@ func runRealAgentCLI(t *testing.T, flavor string) {
 	if !fake.sawHistory("After resume", "First comment about the target") && !fake.sawHistory("After resume", "REFERENCE_SECRET_42") {
 		t.Errorf("fake LLM did not see pre-restart history after resume; reqs=%d", len(fake.reqs))
 	}
+	if flavor == "codex" {
+		view, err := mgr.AgentState(ctx, sess.ID)
+		if err != nil || view.Error != "" || view.Current == nil || view.Current.ModelID != "gpt-5.4" || view.Context == nil || view.Context.Used != 66 {
+			t.Fatalf("Codex agent state: %+v %v", view, err)
+		}
+		if _, err := mgr.CompactSession(ctx, sess.ID); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 10*time.Second, "Codex compaction", func() bool {
+			v, err := mgr.AgentState(ctx, sess.ID)
+			return err == nil && !v.Compacting && v.Context != nil && v.Context.CompactionCount == 1
+		})
+	}
+}
+
+// handleResponses drives the real Codex CLI without credentials or network
+// requests to a model provider.
+func (f *realAgentLLM) handleResponses(w http.ResponseWriter, raw string) {
+	var req struct {
+		Input []struct {
+			Type, Role      string
+			Content, Output any
+		}
+		Tools []struct{ Name string }
+	}
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	var prompt string
+	var flat []string
+	var results []toolResultInfo
+	for _, m := range req.Input {
+		text := flattenContent(m.Content)
+		flat = append(flat, strings.Split(text, "\n\nCurrent request:\n")...)
+		if m.Role == "user" {
+			prompt = text
+			if _, last, ok := strings.Cut(text, "\n\nCurrent request:\n"); ok {
+				prompt = last
+			}
+			results = nil
+		}
+		if m.Type == "function_call_output" {
+			results = append(results, toolResultInfo{text: flattenContent(m.Output)})
+		}
+	}
+	f.record(flat, raw)
+	for _, tool := range req.Tools {
+		if tool.Name != "trees_edit" && tool.Name != "trees_read" {
+			http.Error(w, "unexpected tool: "+tool.Name, 400)
+			return
+		}
+	}
+	name, _, text := f.decide(prompt, results)
+	id := store.NewID("resp_")
+	item := map[string]any{"type": "message", "id": "msg_" + id, "role": "assistant", "content": []any{map[string]string{"type": "output_text", "text": text}}}
+	if name != "" {
+		args := map[string]string{"path": f.refPath}
+		if name == "edit" {
+			args = map[string]string{"path": f.docPath, "oldText": "target wording", "newText": "edited wording"}
+		} else if strings.Contains(prompt, "READ_OUTSIDE") {
+			args["path"] = "/etc/hostname"
+		}
+		data, _ := json.Marshal(args)
+		item = map[string]any{"type": "function_call", "id": "fc_" + id, "call_id": "call_" + id, "name": "trees_" + name, "arguments": string(data)}
+	}
+	send := openAISSEHeaders(w)
+	send(map[string]any{"type": "response.created", "response": map[string]string{"id": id}})
+	send(map[string]any{"type": "response.output_item.done", "item": item})
+	send(map[string]any{"type": "response.completed", "response": map[string]any{"id": id, "status": "completed", "usage": map[string]int{"input_tokens": 42, "output_tokens": 24, "total_tokens": 66}}})
 }
